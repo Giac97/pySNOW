@@ -159,6 +159,39 @@ def distance_matrix_pbc(positions, cell):
 
     return dmat
 
+def cell_matrix(box):
+    """(3,3) cell matrix (rows are cell vectors) from a box given as (3,), (3,1), (3,2) or (3,3)."""
+    box = np.asarray(box, dtype=float)
+    if box.shape == (3, 3):
+        return box
+    if box.shape == (3, 2):
+        return np.diag(box[:, 1] - box[:, 0])
+    if box.shape in ((3,), (3, 1)):
+        return np.diag(box.ravel())
+    raise ValueError("Box must be of shape (3,), (3,1), (3,2) or (3,3)")
+
+
+def minimum_image(vectors, box):
+    """
+    Apply the minimum image convention to displacement vectors.
+
+    Parameters
+    ----------
+    vectors : np.ndarray
+        displacement vectors, shape (..., 3)
+    box : np.ndarray
+        simulation box as (3,) lengths, (3,2) bounds or (3,3) cell vectors (rows)
+
+    Returns
+    -------
+    vectors : np.ndarray
+        the shortest periodic images of the displacement vectors
+    """
+    cell = cell_matrix(box)
+    frac = np.asarray(vectors, dtype=float) @ np.linalg.inv(cell)
+    return (frac - np.round(frac)) @ cell
+
+
 def nn_pbc(coords, box, cut_off):
     """
     Computes the nearest neighbour list with a slower but pbc-compatible algorithm

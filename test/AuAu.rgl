@@ -1,0 +1,17 @@
+# RGL potential parameters (Cleri & Rosato, PRB 48, 22 (1993)) - test file
+# elements
+Au Au
+# parameters for a-a, b-b, a-b
+#
+10.229d0 10.229d0 10.229d0
+4.036d0 4.036d0 4.036d0
+0.2061d0 0.2061d0 0.2061d0
+1.790d0 1.790d0 1.790d0
+# metal properties
+#
+3.78d0 3.78d0
+1.02d0 1.02d0
+196.97d0 196.97d0
+# cutoff
+#
+4.08d0 4.99d0

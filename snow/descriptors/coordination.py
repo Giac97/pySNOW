@@ -1,5 +1,37 @@
 import numpy as np
-from snow.descriptors.utils import pair_list, nearest_neighbours, pbc_distance, progress_bar
+from snow.descriptors.utils import pair_list, nearest_neighbours, pbc_distance, progress_bar, minimum_image
+
+
+def _site_center(coords, members, pbc=False, box=None):
+    """Center of a group of atoms; with pbc, the members are taken as the periodic images closest to the first."""
+    positions = coords[list(members)]
+    if not pbc:
+        return positions.mean(axis=0)
+    return positions[0] + minimum_image(positions - positions[0], box).mean(axis=0)
+
+def _is_four_hollow(coords, members, center, neigh_list, pbc=False, box=None, tol=0.1):
+    """Whether four atoms surround `center` as a four-fold hollow site: the four atoms are equidistant from the
+    centre (within `tol`), nearly coplanar, and no other neighbour of theirs is closer to the centre.
+
+    Pairs of neighbouring pairs also form other groups of four atoms (e.g. along a row, or across a triangle) whose
+    centre is not a hollow site: they are rejected here."""
+    rel = coords[list(members)] - center
+    if pbc:
+        rel = minimum_image(rel, box)
+    d = np.linalg.norm(rel, axis=1)
+    if d.min() <= 0 or d.max() > (1 + tol) * d.min():
+        return False
+    if np.linalg.svd(rel - rel.mean(axis=0), compute_uv=False)[-1] > 0.3 * d.mean():
+        return False          # not planar
+    others = sorted(set(int(n) for m in members for n in neigh_list[m]) - set(int(m) for m in members))
+    if others:
+        rel_o = coords[others] - center
+        if pbc:
+            rel_o = minimum_image(rel_o, box)
+        if np.linalg.norm(rel_o, axis=1).min() < (1 - tol / 2) * d.min():
+            return False      # another atom sits closer to the centre than the four
+    return True
+
 
 def coordination_number(coords, cut_off, neigh_list=False, pbc=False, box=None):
     """
@@ -199,9 +231,7 @@ def bridge_gcn(coords: np.ndarray,
             b_gcn_i = sum(coord_numb[neigh] for neigh in neigh_unique_12) - (coord_numb[p[0]] + coord_numb[p[1]])
             b_gcn.append(b_gcn_i / cn_max)
         if phantom:
-            pos_1 = coords[p[0]]
-            pos_2 = coords[p[1]]
-            sites.append((pos_1 + pos_2) / 2)
+            sites.append(_site_center(coords, p, pbc, box))
     if phantom:
         return np.asarray(sites), pairs, b_gcn
     else:
@@ -276,7 +306,7 @@ def three_hollow_gcn(coords: np.ndarray,
                 new_triplet = sorted([p[0], p[1], cn])
                 if not new_triplet in triplets:  # this is a new surface triplet
                     triplets.append(new_triplet)
-                    sites.append((coords[p[0]] + coords[p[1]] + coords[cn]) / 3)
+                    sites.append(_site_center(coords, new_triplet, pbc, box))
                     neigh_unique_triplet = []
                     for idx in new_triplet:
                         neigh_unique_triplet += neigh_list[idx]
@@ -391,11 +421,11 @@ def four_hollow_gcn(coords: np.ndarray,
             if (indices[2] in common_nb_j) and (indices[3] in common_nb_j):
                 new_fours = sorted(indices)
                 if not new_fours in fours:
+                    center = _site_center(coords, new_fours, pbc, box)
+                    if not _is_four_hollow(coords, new_fours, center, neigh_list, pbc, box):
+                        continue
                     fours.append(new_fours)
-                    newsite = np.array([0., 0., 0.])
-                    for at in new_fours:
-                        newsite += coords[at]
-                    sites.append(newsite / 4.0)
+                    sites.append(center)
                     neigh_unique_four = []
                     for idx in new_fours:
                         neigh_unique_four += neigh_list[idx]

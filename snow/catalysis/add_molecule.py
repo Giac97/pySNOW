@@ -4,8 +4,7 @@ from scipy.spatial.distance import cdist
 from snow.misc.rototranslation import align_z_to_axis, rotate_around_ax
 from snow.descriptors.shape_descriptors import geometric_com as gcom
 from snow.descriptors.coordination import coordination_number, bridge_gcn, three_hollow_gcn, four_hollow_gcn
-
-#TODO: extend to pbc
+from snow.descriptors.utils import minimum_image
 
 def add_molecule(el: list[str],
                 coords: np.ndarray, 
@@ -87,7 +86,7 @@ def add_molecule(el: list[str],
         return el, coords
 
 
-def get_local_neighbours(coords, site, cutoff):
+def get_local_neighbours(coords, site, cutoff, box=None):
     """get coordinates of atoms inside a given cutoff wrt to a given site
     
     Parameters
@@ -98,6 +97,9 @@ def get_local_neighbours(coords, site, cutoff):
         site around which the cutoff sphere is deifned
     cutoff : float
         cutoff value to distinguish atoms inside or outside the bubble
+    box : np.ndarray, optional
+        simulation box for periodic boundary conditions ((3,), (3,2) or (3,3)). If given, the periodic
+        images of the neighbours closest to the site are returned.
     
     Returns
     -------
@@ -105,14 +107,18 @@ def get_local_neighbours(coords, site, cutoff):
         list of coordinates of atoms inside the cutoff sphere wrt to center """
 
 
-    neighbours = np.array([coord for coord in coords if (np.linalg.norm(coord-site) < cutoff) ])
+    coords = np.asarray(coords, dtype=float)
+    displacements = coords - site
+    if box is not None:
+        displacements = minimum_image(displacements, box)
+    neighbours = site + displacements[np.linalg.norm(displacements, axis=1) < cutoff]
 
     if neighbours is None:
         raise Exception("cutoff is too small in locally_normal_direction, no neighbours found to define a locally normal direction.")
 
     return neighbours
 
-def locally_normal_direction(coords: np.ndarray, site: np.ndarray, cutoff: float):
+def locally_normal_direction(coords: np.ndarray, site: np.ndarray, cutoff: float, box=None):
     """
     get a locally normal orinetation with respect to a site on a surface.
 
@@ -128,6 +134,8 @@ def locally_normal_direction(coords: np.ndarray, site: np.ndarray, cutoff: float
         cordinates of the site
     cutoff : float
         cutoff value to define the local atomic environment of the site 
+    box : np.ndarray, optional
+        simulation box for periodic boundary conditions
 
     Returns
     -------
@@ -138,7 +146,7 @@ def locally_normal_direction(coords: np.ndarray, site: np.ndarray, cutoff: float
     #should we remove the two atoms from birdge sites neighbour calculations?
 
     #get neighbours of the site
-    neighbours = get_local_neighbours(coords, site, cutoff)
+    neighbours = get_local_neighbours(coords, site, cutoff, box)
 
     #compute a locally normal direction
 
@@ -152,7 +160,7 @@ def locally_normal_direction(coords: np.ndarray, site: np.ndarray, cutoff: float
     return direction 
 
 
-def triplet_normal(coords: np.ndarray, triplet: list[int], cutoff):
+def triplet_normal(coords: np.ndarray, triplet: list[int], cutoff, box=None):
     """
     get the normal direction wrt to a plane defined by the three atoms making up a triplet.
 
@@ -167,6 +175,8 @@ def triplet_normal(coords: np.ndarray, triplet: list[int], cutoff):
         list of the ids of the atoms making up the triplet
     cutoff : float
         cutoff value to define the local atomic environment of the atom to correctly point outwards wrt to the surface
+    box : np.ndarray, optional
+        simulation box for periodic boundary conditions
 
     Returns
     -------
@@ -176,6 +186,9 @@ def triplet_normal(coords: np.ndarray, triplet: list[int], cutoff):
     """
 
     p1, p2, p3 = coords[triplet[0]], coords[triplet[1]], coords[triplet[2]]
+    if box is not None:
+        # use the periodic images of the triplet atoms closest to the first one
+        p2, p3 = p1 + minimum_image(np.array([p2 - p1, p3 - p1]), box)
 
     ax1 = p2-p1
     ax2 = p3-p1
@@ -185,7 +198,7 @@ def triplet_normal(coords: np.ndarray, triplet: list[int], cutoff):
 
     #a check on orientation:
     site = (p1+p2+p3)/3.
-    neighs = get_local_neighbours(coords, site, cutoff)
+    neighs = get_local_neighbours(coords, site, cutoff, box)
 
     if np.dot(normal, site-gcom(neighs)) >= 0:
         return normal
@@ -193,7 +206,7 @@ def triplet_normal(coords: np.ndarray, triplet: list[int], cutoff):
         return normal*-1.
 
 
-def fourplet_normal(coords: np.ndarray, fourplet: list[int], cutoff):
+def fourplet_normal(coords: np.ndarray, fourplet: list[int], cutoff, box=None):
     """
     get the local normal direction for a fourplet of atoms.
 
@@ -211,6 +224,8 @@ def fourplet_normal(coords: np.ndarray, fourplet: list[int], cutoff):
         list of the ids of the atoms making up the fourplet
     cutoff : float
         cutoff value to define the local atomic environment of the atom to correctly point outwards wrt to the surface
+    box : np.ndarray, optional
+        simulation box for periodic boundary conditions
 
     Returns
     -------
@@ -220,10 +235,10 @@ def fourplet_normal(coords: np.ndarray, fourplet: list[int], cutoff):
 
     p1, p2, p3, p4 = coords[fourplet[0]], coords[fourplet[1]], coords[fourplet[2]], coords[fourplet[3]]
     
-    n1 = triplet_normal(coords, [fourplet[0], fourplet[1], fourplet[2]], cutoff)
-    n2 = triplet_normal(coords, [fourplet[0], fourplet[1], fourplet[3]], cutoff)
-    n3 = triplet_normal(coords, [fourplet[1], fourplet[2], fourplet[3]], cutoff)
-    n4 = triplet_normal(coords, [fourplet[0], fourplet[2], fourplet[3]], cutoff)
+    n1 = triplet_normal(coords, [fourplet[0], fourplet[1], fourplet[2]], cutoff, box)
+    n2 = triplet_normal(coords, [fourplet[0], fourplet[1], fourplet[3]], cutoff, box)
+    n3 = triplet_normal(coords, [fourplet[1], fourplet[2], fourplet[3]], cutoff, box)
+    n4 = triplet_normal(coords, [fourplet[0], fourplet[2], fourplet[3]], cutoff, box)
 
     normal = n1+n2+n3+n4
     return normal / np.linalg.norm(normal)
@@ -261,7 +276,163 @@ def check_overlapping(el: list[str], coords: np.ndarray, atomic_radii: dict):
 
     return np.any(dist_matrix < radii_sum)#, np.where(dist_matrix < radii_sum)
 
-def cover_surface(el, coords, cutoff, thr_cn, el_adsorbate, coords_adsorbate, distance, atomic_radii, ratio=1.0, sites_type: str = 'atop', theta=0., phi=0.):
+def cover_sites(el, coords, sites, directions, el_adsorbate, coords_adsorbate, distance, atomic_radii, ratio=1.0,
+                theta=0., phi=0., seed=None, verbose=True, box=None):
+    """
+    Place molecules on the given sites, in random order, skipping those that would overlap with other atoms.
+
+    Only the atoms of each new molecule are checked against the atoms already in the system (substrate and
+    previously placed molecules), so the substrate itself may have overlapping radii.
+
+    Parameters
+    ----------
+    el : list
+        list of chemical symbols of atoms in the original system
+    coords : np.ndarray
+        coordinates of atoms in the original system
+    sites : np.ndarray
+        (n_sites, 3) coordinates of the adsorption sites
+    directions : np.ndarray
+        (n_sites, 3) outward directions along which molecules are placed on each site
+    el_adsorbate : list
+        list of chemical symbols of atoms in the molecule to be added
+    coords_adsorbate : np.ndarray
+        coordinates of atoms in the molecule to be added (anchor atom in the origin)
+    distance : float
+        distance at which the molecule should be placed from the adsorption site
+    atomic_radii : dict
+        a dictionary in the form { element : radius } to check that generated
+        geometries do not have overlapping atoms
+    ratio : float, default 1.0
+        fraction of the placed molecules to keep (randomly chosen)
+    theta : float
+        tilt angle in radians of the molecule with respect to the direction vector
+    phi : float
+        angle in radians to rotate the molecule around the direction vector.
+    seed : int, optional
+        seed of the random number generator, for reproducible coverages. If None, numpy's global
+        random state is used.
+    verbose : bool, default True
+        print how many sites were rejected
+    box : np.ndarray, optional
+        simulation box: if given, overlaps are checked with the minimum image convention
+
+    Returns
+    -------
+    new_el : list
+        list of chemical symbols of atoms in the system with the appended molecules
+    new_coords : np.ndarray
+        coordinates of atoms in the system with the appended molecules
+    """
+
+    assert 0.0 <= ratio <= 1.0
+    rng = np.random if seed is None else np.random.default_rng(seed)
+
+    el = list(el)
+    coords = np.asarray(coords, dtype=float).reshape(-1, 3)
+    radii = [atomic_radii[s] for s in el]
+    radii_ads = np.array([atomic_radii[s] for s in el_adsorbate])
+
+    placed_coords = [coords]
+    el_ads_list = []
+    coords_ads_list = []
+    overlap_count = 0
+
+    #iterate randomly over sites and try to place a molecule there
+    for i in rng.permutation(len(sites)):
+        el_ads, coords_ads = add_molecule(el, coords, sites[i], directions[i], distance, el_adsorbate,
+                                          coords_adsorbate, theta, phi, molecule_only=True)
+        current = np.vstack(placed_coords)
+        if box is None:
+            dist = cdist(coords_ads, current)
+        else:
+            dist = np.linalg.norm(minimum_image(coords_ads[:, None, :] - current[None, :, :], box), axis=-1)
+        too_close = dist < radii_ads[:, None] + np.asarray(radii)[None, :]
+        if too_close.any():
+            overlap_count += 1
+            continue
+        placed_coords.append(coords_ads)
+        radii.extend(radii_ads)
+        el_ads_list.append(list(el_ads))
+        coords_ads_list.append(coords_ads)
+
+    if verbose:
+        print('tries that resulted in overlapping atoms:', overlap_count)
+
+    #only keep a (random) ratio fraction of the full coverage
+    keep = np.arange(len(el_ads_list))
+    if ratio < 1.:
+        keep = np.sort(rng.choice(len(el_ads_list), int(np.round(ratio * len(el_ads_list))), replace=False))
+        if verbose:
+            print('only kept', len(keep), 'adsorbates out of', len(el_ads_list), 'possible ones ')
+
+    new_el = el + [s for i in keep for s in el_ads_list[i]]
+    new_coords = np.vstack([coords] + [coords_ads_list[i] for i in keep])
+    return new_el, new_coords
+
+
+def surface_sites(coords, cutoff, thr_cn, sites_type='atop', pbc=False, box=None):
+    """
+    Adsorption sites of a given type on the surface of a system and their outward normal directions.
+
+    Parameters
+    ----------
+    coords : np.ndarray
+        coordinates of atoms in the system
+    cutoff : float
+        cutoff to compute nearest neighbours and coordination numbers
+    thr_cn : int
+        only atoms with coordination number < thr_cn are considered surface atoms
+    sites_type : str, default 'atop'
+        'atop', 'bridge', 'three-hollow' or 'four-hollow'
+    pbc : bool, default False
+        use periodic boundary conditions, so that atoms at the box faces of e.g. a periodic slab are not
+        considered surface atoms
+    box : np.ndarray, optional
+        simulation box, required if pbc is True ((3,) lengths with coordinates in [0, L), (3,2) or (3,3))
+
+    Returns
+    -------
+    sites : np.ndarray
+        (n_sites, 3) coordinates of the sites. Sites without a well defined outward direction are skipped.
+    directions : np.ndarray
+        (n_sites, 3) locally normal outward directions
+    """
+    if pbc and box is None:
+        raise ValueError("A box is required when pbc is True")
+    nbox = box if pbc else None
+    if sites_type == 'atop':
+        cns = coordination_number(coords, cutoff, pbc=pbc, box=nbox)
+        sites = np.asarray([coord for coord, cn in zip(coords, cns) if cn<thr_cn ])
+        normal = [lambda k: locally_normal_direction(coords, sites[k], cutoff, nbox)]
+    elif sites_type == 'bridge':
+        sites, pairs, bgcns = bridge_gcn(coords, cutoff, thr_cn, pbc=pbc, box=nbox)
+        normal = [lambda k: locally_normal_direction(coords, sites[k], cutoff, nbox)]
+    elif sites_type == 'three-hollow':
+        sites, triplets, tgcns = three_hollow_gcn(coords, cutoff, thr_cn, pbc=pbc, box=nbox)
+        normal = [lambda k: triplet_normal(coords, triplets[k], cutoff, nbox)]
+    elif sites_type == 'four-hollow':
+        sites, fourplets, fgcns = four_hollow_gcn(coords, cutoff, thr_cn, pbc=pbc, box=nbox)
+        normal = [lambda k: fourplet_normal(coords, fourplets[k], cutoff, nbox)]
+    else:
+        raise Exception(f'sites_type {sites_type} not recognized.')
+
+    # sites whose environment is symmetric have no outward direction (e.g. inside a slab without pbc): skip them
+    keep, directions = [], []
+    for k in range(len(sites)):
+        try:
+            direction = normal[0](k)
+        except Exception:
+            continue
+        if np.all(np.isfinite(direction)):
+            keep.append(k)
+            directions.append(direction)
+    sites = np.asarray(sites, dtype=float).reshape(-1, 3)[keep]
+    return sites, np.asarray(directions, dtype=float).reshape(-1, 3)
+
+
+def cover_surface(el, coords, cutoff, thr_cn, el_adsorbate, coords_adsorbate, distance, atomic_radii, ratio=1.0,
+                  sites_type: str = 'atop', theta=0., phi=0., seed=None, verbose=True, pbc=False, box=None):
     """
     Cover as much as possible the surface of a system with molecules while avoiding overlapping.
 
@@ -277,6 +448,8 @@ def cover_surface(el, coords, cutoff, thr_cn, el_adsorbate, coords_adsorbate, di
         coordinates of atoms in the original system
     cutoff : float
         cutoff to compute nearest neighbours and (generalized) coordination numbers
+    thr_cn : int
+        only atoms with coordination number < thr_cn are considered surface atoms
     el_adsorbate : list
         list of chemical symbols of atoms in the molecule to be added
     coords_adsorbate : np.ndarray
@@ -298,6 +471,15 @@ def cover_surface(el, coords, cutoff, thr_cn, el_adsorbate, coords_adsorbate, di
         direction vector and the initial z axis of your molecule
     phi: float
         angle in radians to rotate the molecule around the direction vector.
+    seed : int, optional
+        seed of the random number generator, for reproducible coverages. If None (default), numpy's
+        global random state is used.
+    verbose : bool, default True
+        print how many sites were rejected because of overlapping atoms
+    pbc : bool, default False
+        use periodic boundary conditions (e.g. for slabs: no molecules on the periodic box faces)
+    box : np.ndarray, optional
+        simulation box, required if pbc is True. With (3,) box lengths, coordinates must lie in [0, L).
 
     Returns
     -------
@@ -308,64 +490,6 @@ def cover_surface(el, coords, cutoff, thr_cn, el_adsorbate, coords_adsorbate, di
     
     """
 
-    assert 0.0 <= ratio <= 1.0
-
-    #get sites and normal directions
-    if sites_type == 'atop':
-        cns = coordination_number(coords, cutoff)
-        sites = np.asarray([coord for coord, cn in zip(coords, cns) if cn<thr_cn ])
-        directions = np.asarray([ locally_normal_direction(coords, site, cutoff) for site in sites ])
-    elif sites_type == 'bridge':
-        sites, pairs, bgcns = bridge_gcn(coords, cutoff, thr_cn)
-        directions = np.asarray([ locally_normal_direction(coords, site, cutoff) for site in sites ])
-    elif sites_type == 'three-hollow':
-        sites, triplets, tgcns = three_hollow_gcn(coords, cutoff, thr_cn)
-        directions = np.asarray([ triplet_normal(coords, triplet, cutoff) for triplet in triplets ])
-    elif sites_type == 'four-hollow':
-        sites, fourplets, fgcns = four_hollow_gcn(coords, cutoff, thr_cn)
-        directions = np.asarray([ fourplet_normal(coords, fourplet, cutoff) for fourplet in fourplets ])
-    else:
-        raise Exception(f'sites_type {sites_type} not recognized.')
-
-    #iterate randomly over sites and try to place a molecule there
-    indexes = np.random.permutation(len(sites))
-
-    test_el     = el
-    test_coords = coords
-
-    el_ads_list = []
-    coords_ads_list = []
-
-    overlap_count = 0
-
-    #add adsorbates to full coverage
-    for i in indexes:
-        site = sites[i]
-        direction = directions[i]
-        #for now fixed orientation
-        el_ads, coords_ads = add_molecule(test_el, test_coords, site, direction, distance, el_adsorbate, coords_adsorbate, theta, phi, molecule_only=True)
-
-        if not check_overlapping(test_el+el_ads, np.vstack((test_coords,coords_ads)), atomic_radii):
-            test_el = test_el + el_ads
-            test_coords = np.vstack((test_coords,coords_ads))
-            el_ads_list.append(el_ads)
-            coords_ads_list.append(coords_ads)
-        
-        else:
-            overlap_count +=1
-    
-    print('tries that resulted in overlapping atoms:',overlap_count)
-
-
-    #only keep a (random) ratio fraction of the full coverage
-    if ratio < 1.:
-        test_el = el
-        test_coords = coords
-        keep_indexes = np.random.choice( len(el_ads_list), int(np.round(ratio*len(el_ads_list))), replace=False )
-        for i in keep_indexes:
-            test_el = test_el + el_ads_list[i]
-            test_coords = np.vstack((test_coords, coords_ads_list[i]))
-    
-        print('only kept',len(keep_indexes),'adsorbates out of',len(el_ads_list),'possible ones ')
-
-    return test_el, test_coords
+    sites, directions = surface_sites(coords, cutoff, thr_cn, sites_type, pbc=pbc, box=box)
+    return cover_sites(el, coords, sites, directions, el_adsorbate, coords_adsorbate, distance, atomic_radii,
+                       ratio=ratio, theta=theta, phi=phi, seed=seed, verbose=verbose, box=box if pbc else None)

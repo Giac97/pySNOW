@@ -6,11 +6,13 @@
 
 import numpy as np
 from snow.misc.constants import cm_coeffs
+from snow.misc.scattering_factors import WAASMAIER_KIRFEL
 
 def thomson(element: str ,q : float):
     """
     Computes the Thomson part of the atomic form factor at given exchanged
-    momentum using the Cromer-Mann approximation
+    momentum with the 5-Gaussian parametrization of Waasmaier and Kirfel (Acta Cryst. A51, 416 (1995));
+    ions and labels missing there use the Cromer-Mann table of snow.misc.constants.
     
     Parameters
     ----------
@@ -24,6 +26,11 @@ def thomson(element: str ,q : float):
     f : float 
         Atomic form factor for the element at given exchanged momentum
     """
+    if element in WAASMAIER_KIRFEL:
+        a, b, c = WAASMAIER_KIRFEL[element]
+        s2 = (np.asarray(q, dtype=float) / (4 * np.pi)) ** 2
+        return c + sum(ai * np.exp(-bi * s2) for ai, bi in zip(a, b))
+    # note: the Cromer-Mann table lists only three of the four b coefficients (the fourth Gaussian is dropped)
     coeffs=cm_coeffs[element]
     f = coeffs['c']
     for a,b in zip(coeffs["a"],coeffs["b"]):

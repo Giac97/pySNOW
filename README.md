@@ -41,6 +41,21 @@ scipy
 
 Some optional dependencies are: `pytest` for testing, `tqdm` for visualizing progress in looped calculations. PySNOW is also proficuously coupled with the I/O modules of packages such as `ase`, which offers a plethora of formats to read data from - this data can be then directly analyzed with pySNOW.
 
+### Simulation codes installed by pySNOW
+
+The GUI can install the codes it drives in its own environment (`~/.local/share/pySNOW/env`, created with
+micromamba from conda-forge; no administrator rights needed): Quantum ESPRESSO, LAMMPS, GPAW, SIESTA, xtb/tblite,
+MACE and GRACE ML potentials, POV-Ray, Tachyon, ffmpeg and OpenMPI. Use *Tools → Install simulation codes and tools*, the
+*Install…* button of any Run page, or the command line:
+
+```
+python -m snow.gui.core.components list
+python -m snow.gui.core.components install qe mace povray    # --mpi for MPI builds of LAMMPS/SIESTA
+```
+
+Installed programs are found automatically together with any other installation (PATH, conda environments).
+VASP and gated model weights (fairchem UMA) are not installed.
+
 ### (Optional) tests
 
 We recommend running tests to check everything is working properly after installing pySNOW. A few automated tests can be done using the `pytest` package (an extra, optional dependence):
@@ -49,6 +64,99 @@ We recommend running tests to check everything is working properly after install
 pip install pytest
 cd tests
 pytest
+```
+
+## Graphical interface
+
+pySNOW ships an optional, OVITO-like graphical interface to visualize structures and trajectories and to build
+analysis pipelines interactively. Install the extra dependencies (PySide6, pyvista, pyvistaqt, matplotlib) and launch it:
+
+```
+pip install "snow[gui]"
+snow-gui structure.xyz            # or: python -m snow.gui
+snow-gui movie.xyz --pipeline my_pipeline.json
+```
+
+On Linux, `snow-gui --install-desktop` (or Help → Add pySNOW to the application menu) installs a launcher with
+the pySNOW icon, which is also shown in the dock and in Alt+Tab; `--uninstall-desktop` removes it.
+
+- **Data sources**: XYZ / extended XYZ (single frames or movies, read lazily; `Lattice`, `pbc`, extra columns and
+  numeric comment values are parsed), LAMMPS dump and data files, CIF (symmetry expanded), volumetric files (cube,
+  CHGCAR, XSF), and any format readable by ASE if it is installed.
+- **Pipeline**: modifiers are applied from top to bottom and can be reordered, duplicated or disabled. Each step is cached,
+  so changing one parameter only recomputes the modifiers below it. Computations run in the background and can be
+  interrupted. Neighbour cutoffs are preset from the nearest-neighbour distance of the loaded structure.
+- **Modifiers** wrap the pySNOW routines: coordination number, atop GCN (also strained/surface only), bridge and hollow
+  adsorption sites, CNA patterns and signatures, Steinhardt parameters, strain, LAE, PDDF (per element pair),
+  g(r), distance from the center of mass, layer profiles, histograms, SAXS, shape descriptors, Pt ORR activity, MSD,
+  adsorbate placement (library of common molecules or custom xyz, on atop/bridge/hollow or selected sites);
+  plus expression selection, compute property, delete selected, rotations/centering, element assignment and color coding.
+- **Data inspector**: per-atom table with expression filter (e.g. `CN < 9 and Element == "Au"`), global attributes,
+  data tables with plots, adsorption sites and time series of any attribute over the whole trajectory.
+- **Viewport**: fast shaded atoms or high quality physically based rendering (metallic materials, environment
+  lighting, shadows), per-atom ambient occlusion and outlines that work with any number of atoms, supersampling,
+  bonds, simulation cell, adsorption sites, picking (click an atom to inspect it), trajectory playback, snapshots
+  and publication-quality images rendered with [POV-Ray](https://www.povray.org/) or
+  [Tachyon](http://jedi.ks.uiuc.edu/~johns/tachyon/) (the VMD look: ambient occlusion, outlines, depth cueing; fast
+  with 1e5-1e6 atoms), in a dark or light theme.
+- **Quantum ESPRESSO**: generate pw.x input files from the configuration on screen (one page per namelist/card,
+  Monkhorst-Pack grids from a k-point spacing or density, fixed atoms from the selection, vacuum boxes for clusters),
+  pick pseudopotentials by library/functional/type and download the missing ones (pslibrary, PseudoDojo, SG15) with
+  suggested cutoffs; open pw.x outputs to follow relaxations and MD (energies, forces, stress, magnetization, SCF
+  convergence), also while the calculation is running.
+- **SIESTA, LAMMPS, GPAW**: the same "Inputs" menu generates SIESTA .fdf files (with PseudoDojo PSML
+  pseudopotentials), LAMMPS input scripts and data files (EAM/MEAM/Tersoff/SW potentials from the LAMMPS repository,
+  RGL potentials, Lennard-Jones, OpenKIM) and GPAW Python scripts (relaxations and MD with ASE; PAW datasets
+  downloaded or generated when missing).
+- **Build**: multi-shell icosahedral clusters shell by shell (Mackay, Bergman, chiral and anti-Mackay shells,
+  `snow.build.icosahedra`, after Canestrari et al., Nat. Commun. 16, 1655 (2025)), and clusters, surface slabs and
+  bulk crystals with the ASE builders, molecules from SMILES (RDKit) or PubChem; modifiers to replicate cells,
+  generate random substitutional alloys, find interstitial sites and insert interstitial defects, and rattle atoms.
+- **Live simulations** from the GUI with LAMMPS, pw.x, SIESTA, GPAW and machine-learning potentials (MACE, fairchem
+  UMA, GRACE, xTB or any ASE calculator): the trajectory is shown and analysed while it is written, with pause, clean
+  stop and kill. Multi-stage protocols (minimize, heat, anneal/quench with temperature ramps) and basin-hopping global
+  optimization with atom exchanges for the chemical ordering of alloys. NEB, vibrations/phonons (with IR spectra
+  and thermochemistry: ZPE, H, S, G) and adsorption energies on all distinct sites with ML potentials; structure
+  comparison (RMSD with atom matching, isomer search).
+- **xTB** (tblite): charge, spin, implicit solvent (ALPB/GBSA) and electronic temperature for every run; electronic
+  properties (Mulliken charges, Wiberg bond orders, dipole, orbitals and HOMO-LUMO gap, Fukui indices and vertical
+  IP/EA for reactive sites) with the atoms colored by them; UV/Vis absorption and ECD spectra with sTDA-xTB; Raman (qualitative); training sets
+  for machine-learning potentials from MD at several temperatures, ready for MACE fine-tuning.
+- **Spectroscopy and reporting**: EXAFS (FEFF via xraylarch) averaged over MD snapshots with comparison to measured
+  χ(k); XPS core-level shifts by ΔSCF with GPAW; methods paragraph, references (BibTeX) and HTML/PDF reports of any
+  run.
+- Initial magnetic moments and charges for DFT inputs (`snow.build.magnetism`): oxidation states by charge balance,
+  d/f spin-only moments of ions, coordination dependent moments of magnetic metals, ferro/antiferromagnetic orders.
+- **Porous materials** (`snow.porous`): CIF import with symmetry and disorder handling, search and download from
+  MOFX-DB (CoRE MOF, hMOF, ...) and the Crystallography Open Database, pore analysis (LCD, PLD, void fraction,
+  surface area, pore size distribution, channel dimensionality, accessible channels drawn in the viewport), building
+  blocks and net topology of MOFs, framework checks and solvent removal, GCMC adsorption isotherms run live (or
+  RASPA2 inputs), framework stability (cell relaxation and bulk modulus) with ML potentials.
+- **Electronic structure** (`snow.electronic`): cube, CHGCAR/LOCPOT/ELFCAR and XSF volumetric data with
+  isosurfaces (orbitals, density differences), slices, planar averages and work functions; projected DOS
+  (projwfc.x, DOSCAR) with d-band centres; band structures (pw.x, bands.x, EIGENVAL) with band gaps; a Quantum
+  ESPRESSO workflow from the structure on screen ((relax) → scf → nscf → projwfc.x → bands) run live from the GUI.
+- **Batch processing and trajectory statistics**: apply a pipeline to many files in parallel and collect the
+  results in one table; time series with running and block averages, correlation times, equilibration detection.
+- **Editing and usability**: pick atoms to measure distances, angles and dihedrals; delete, move (also by
+  dragging), add or change atoms as an undoable pipeline step; undo/redo; sessions; movie export (MP4/GIF, viewport
+  or POV-Ray/Tachyon with several frames rendered in parallel, with attribute overlays); embedded Python console; command palette (F1) and modifier search (Ctrl+K);
+  start page with examples; dockable, restorable layout; timing, warnings and progress on every pipeline step.
+- **Simulation outputs**: pw.x, SIESTA, GPAW and LAMMPS outputs open as trajectories of their steps, with a run
+  panel (energy, forces/temperature and SCF convergence) that follows running calculations.
+- **Export**: processed frames/trajectories as extended XYZ, tables as CSV, pipelines as JSON and as a standalone
+  Python script using pySNOW, so that analyses set up in the GUI can be rerun in batch.
+
+To extend the GUI (new analyses, file formats, builders, simulation codes, panels), see the
+[developer manual](docs/developer_manual.md).
+
+The pipeline core (`snow.gui.core`) does not depend on Qt, so saved pipelines can also be applied from Python:
+
+```python
+from snow.gui.core import Pipeline
+pipeline = Pipeline.load("my_pipeline.json")
+frame, statuses = pipeline.evaluate(0)
+print(frame.attributes, frame.properties["CN"])
 ```
 
 ## How to cite
