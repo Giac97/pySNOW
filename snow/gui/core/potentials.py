@@ -33,6 +33,11 @@ PAIR_STYLES = {
     "eam/alloy": PairStyle("eam/alloy", "Embedded atom method, setfl format (alloys)", (".eam.alloy", ".setfl")),
     "eam/fs": PairStyle("eam/fs", "Finnis-Sinclair EAM", (".eam.fs",)),
     "eam": PairStyle("eam", "Embedded atom method, funcfl format (one element)", (".eam",), single_element=True),
+    "adp": PairStyle("adp", "Angular-dependent potential (EAM + angular terms, setfl-like)", (".adp", ".adp.txt")),
+    "eam/cd": PairStyle("eam/cd", "Concentration-dependent EAM (alloys)", (".cdeam",)),
+    "eam/he": PairStyle("eam/he", "EAM for metals with helium", (".eam.he",)),
+    "meam/spline": PairStyle("meam/spline", "Spline-based modified EAM", (".meam.spline",)),
+    "pace": PairStyle("pace", "Atomic cluster expansion (LAMMPS built with ML-PACE)", (".yace", ".ace")),
     "rgl": PairStyle("rgl", "RGL / Gupta from an RGL file, tabulated as eam/fs (any LAMMPS build)", parameters=True),
     "smatb": PairStyle("smatb", "RGL / Gupta with the native smatb style (LAMMPS built with SMTBQ/EXTRA-PAIR)",
                        parameters=True),
@@ -91,7 +96,7 @@ def file_elements(path: str, style: str) -> list:
     with open(path, "r", errors="replace") as f:
         lines = [f.readline() for _ in range(400)]
     try:
-        if style in ("eam/alloy", "eam/fs"):
+        if style in ("eam/alloy", "eam/fs", "adp", "eam/cd", "eam/he"):
             return lines[3].split()[1:1 + int(lines[3].split()[0])]
         if style == "eam":
             from snow.gui.core.siesta import _Z

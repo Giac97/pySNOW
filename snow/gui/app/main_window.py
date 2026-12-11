@@ -70,6 +70,51 @@ def estimate_nn_distance(positions):
     return float(np.median(d[:, 1]))
 
 
+FONT_KEY = "layout/font_offset"      # interface font: offset (pt) from the system font
+DEFAULT_FONT_OFFSET = -1.0           # a smaller font by default
+INSPECTOR_COLLAPSED_KEY = "layout/inspector_collapsed"
+
+
+class CollapsibleTitle(QWidget):
+    """Title bar of a dock with a ▲/▼ button that hides its contents (only the bar stays) or shows them again."""
+
+    toggled = Signal(bool)          # True: collapsed
+
+    def __init__(self, title, parent=None):
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 2, 4, 2)
+        self.title = QLabel(title)
+        self.title.setStyleSheet("font-weight: 600;")
+        self.note = QLabel()
+        self.note.setProperty("muted", True)
+        self.button = QToolButton()
+        self.button.setAutoRaise(True)
+        self.button.clicked.connect(lambda: self.set_collapsed(not self.collapsed, emit=True))
+        layout.addWidget(self.title)
+        layout.addWidget(self.note, 1)
+        layout.addWidget(self.button)
+        self.collapsed = False
+        self.set_collapsed(False)
+
+    def set_collapsed(self, collapsed, emit=False):
+        self.collapsed = bool(collapsed)
+        self.button.setText("▲" if self.collapsed else "▼")
+        self.button.setToolTip("Show the panel" if self.collapsed else "Minimize the panel")
+        if not self.collapsed:
+            self.set_note("")
+        if emit:
+            self.toggled.emit(self.collapsed)
+
+    def set_note(self, text):
+        self.note.setText(f"   {text}" if text else "")
+        t = theme.current()
+        self.button.setStyleSheet(f"color: {t.accent_fg}; font-weight: 700;" if text else "")
+
+    def mouseDoubleClickEvent(self, event):
+        self.set_collapsed(not self.collapsed, emit=True)
+
+
 class ColorButton(QPushButton):
     """Swatch button choosing a color."""
 
@@ -486,7 +531,7 @@ class AnimationBar(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("pySNOW")
+        self.setWindowTitle("SnobbyClobby")
         self.resize(1500, 950)
         self.settings_store = QSettings("pySNOW", "snow-gui")
         self.pipeline = Pipeline()
@@ -499,6 +544,7 @@ class MainWindow(QMainWindow):
         self._pending_picks = None
         self.console = None
         self.camera_path = None          # keyframes of the movie camera path (saved in sessions)
+        self.movie_tracks = None         # animated modifier parameters of the movie (saved in sessions)
         self.history = H.History(H.pipeline_state([]))
         self._restoring = False
 
@@ -604,6 +650,12 @@ class MainWindow(QMainWindow):
         left.raise_()
         self.docks = {"Pipeline": left, "Display": display_dock, "Project": project_dock, "History": history_dock,
                       "Data inspector": bottom, "Python console": self.console_dock}
+        self.inspector_title = CollapsibleTitle("Data inspector")
+        bottom.setTitleBarWidget(self.inspector_title)
+        self.inspector_title.toggled.connect(self.set_inspector_collapsed)
+        self._fixed_inspector_tabs = {self.inspector.tabText(i) for i in range(self.inspector.count())}
+        self.inspector.currentChanged.connect(self._inspector_tab_shown)
+        self._inspector_height = 300
         self._title_timer = QTimer(self)
         self._title_timer.setSingleShot(True)
         self._title_timer.setInterval(0)
@@ -710,16 +762,24 @@ class MainWindow(QMainWindow):
         self._action(f, "Save image…", self.screenshot_dialog, "Ctrl+P")
         self._action(f, "Render image (POV-Ray / Tachyon)…", self.povray_dialog, "Ctrl+R")
         self._action(f, "Export movie…", self.movie_dialog, "Ctrl+Shift+V")
+        self._action(f, "Path-traced render (Blender / glTF / OSPRay)…", self.blender_dialog,
+                     tip="Blender Cycles scene script (+ render in the background), glTF/OBJ export, OSPRay")
         self._action(f, "Export figure (panels)…", self.figure_dialog, "Ctrl+Shift+F",
                      "Several frames or views in one image, with panel letters and captions")
         self._action(f, "Import from an open database (MOFX-DB, COD)…", self.database_dialog, "Ctrl+Shift+D")
+        self._action(f, "Import from OPTIMADE databases (Materials Project, OQMD, NOMAD…)…", self.optimade_dialog,
+                     tip="Search any OPTIMADE provider by elements, formula, sites, band gap, stability")
         f.addSeparator()
         self.build_menu = f.addMenu("Build structure")
         for text, slot in (("Icosahedral shells (Canestrari et al.)…", self.icosahedron_dialog),
                            ("Cluster (ASE)…", lambda: self.ase_build_dialog("cluster")),
                            ("Surface slab (ASE)…", lambda: self.ase_build_dialog("surface")),
                            ("Bulk crystal (ASE)…", lambda: self.ase_build_dialog("bulk")),
-                           ("Molecule (SMILES / PubChem)…", lambda: self.ase_build_dialog("molecule"))):
+                           ("Molecule (SMILES / PubChem)…", lambda: self.ase_build_dialog("molecule")),
+                           ("Solvate the structure (explicit solvent)…", self.solvate_dialog),
+                           ("Interface / heterostructure (lattice matching)…", self.interface_dialog),
+                           ("Supported cluster on a slab…", lambda: self.interface_dialog("cluster")),
+                           ("Make periodic at the borders (PBC enforcer)…", self.pbc_enforce_dialog)):
             self._action(self.build_menu, text, slot)
         self.inputs_menu = f.addMenu("Generate input files")
         groups = (
@@ -735,6 +795,8 @@ class MainWindow(QMainWindow):
                  lambda: self.code_dialog(XtbPropertiesDialog), None))),
             ("Workflows", "layers", (
                 ("Electronic structure: relax → DOS + bands (QE)…", self.electronic_workflow_dialog, None),
+                ("QE tasks: densities, optics, phonons, Hubbard U, Wannier, orderings…", lambda: self.qe_task_dialog(), None),
+                ("QE nudged elastic band (neb.x)…", self.qe_neb_dialog, None),
                 ("Convergence test: cutoff, k-points, smearing (QE)…", self.convergence_dialog, None),
                 ("NEB: minimum energy path (ML potentials)…", lambda: self.code_dialog(NebDialog), None),
                 ("Vibrations, IR, thermochemistry / phonons (ML potentials, xTB)…",
@@ -781,23 +843,56 @@ class MainWindow(QMainWindow):
         tools.addSeparator()
         self._action(tools, "Find isomers in the trajectory…", self.isomers_dialog,
                      tip="Group frames into distinct structures (fingerprints, CNA motif)")
+        self._action(tools, "Structure map (SOAP → PCA / t-SNE / UMAP, clusters)…", self.structure_map_dialog,
+                     tip="2D map of the frames (or of the atoms of this frame), clustering and farthest-point sampling")
         self._action(tools, "RMSD to a reference frame (adds the modifier)", self.add_rmsd_modifier)
-        self._action(tools, "Melting analysis of a heating run…", self.melting_dialog,
-                     tip="Caloric curve, Lindemann index and solid fraction vs temperature; melting temperature")
         self._action(tools, "Arrhenius fit of rates…", lambda: ArrheniusDialog(self).exec())
+        self._action(tools, "Diffusion: MSD, VACF/vibrational DOS, Arrhenius…", self.diffusion_dialog,
+                     tip="Windowed MSD per species and direction, D with error bars, VACF and VDOS, D(T) Arrhenius fits")
         tools.addSeparator()
         self._action(tools, "Compare with an experimental pattern (XRD, SAXS, PDF)…", self.experiment_fit_dialog)
         self._action(tools, "Simulated microscopy image (STEM, HRTEM, AFM)…", self.microscopy_dialog)
-        self._action(tools, "EXAFS from the trajectory (FEFF)…", lambda: self.spectro_dialog("exafs"),
-                     tip="χ(k) and |χ(R)| averaged over absorbers and frames, with FEFF (xraylarch)")
-        self._action(tools, "XPS core-level shifts (GPAW ΔSCF)…", lambda: self.spectro_dialog("xps"))
         self._action(tools, "Open results (vibrations, phonons, NEB, adsorption)…", self.open_results_dialog)
         self._action(tools, "Methods & citations report of a run…", lambda: self.report_dialog(),
                      tip="Methods paragraph, BibTeX of the codes and methods used, HTML/PDF report with figures")
+        self._action(tools, "Analysis report (data, pipeline, plots, snapshots)…", self.pipeline_report_dialog,
+                     tip="HTML/PDF report of the session: data source, modifiers and parameters, outputs with plots, "
+                         "time series, snapshots, open results panels, references")
         self._action(tools, "Batch processing (pipeline on many files)…", lambda: self.batch_dialog(),
                      "Ctrl+Shift+B", "Apply the current pipeline to many files and collect the attributes in a table")
         tools.addSeparator()
+        thermo = tools.addMenu("Thermodynamics")
+        self._action(thermo, "Thermal conductivity (Green-Kubo) from heat flux files…", self.thermal_dialog,
+                     tip="HCACF, running integral κ(t) and plateau from LAMMPS heat flux outputs")
+        self._action(thermo, "Surface phase diagram: REGC MC/MD…",
+                     lambda: self.spectro_dialog("regc"),
+                     tip="Surface phase diagrams using Replica Exchange Gran Canonical + MBAR")
+        self._action(thermo, "Melting analysis of a heating run…", self.melting_dialog,
+                     tip="Caloric curve, Lindemann index and solid fraction vs temperature; melting temperature")
+        spec = tools.addMenu("Spectroscopy")
+        uv_vis = spec.addMenu("UV/VIS Spectroscopy")
+        self._action(uv_vis, "UV/VIS and ECD Spectra (GPAW LR-TDDFT)", lambda: self.spectro_dialog("uvvis"), tip = "Absorption and ECD spectra from linear-response TDDFT")
+        self._action(uv_vis, "UV/VIS and ECD Spectra (GPAW RT-TDDFT)", lambda: self.spectro_dialog("rt"), tip = "Absorption and ECD spectra from real-time (delta-kick) TDDFT")
+        self._action(spec, "EXAFS from the trajectory (FEFF)…", lambda: self.spectro_dialog("exafs"),
+                     tip="χ(k) and |χ(R)| averaged over absorbers and frames, with FEFF (xraylarch)")
+        self._action(spec, "Excited-state relaxation and emission (GPAW ΔSCF)…",
+                     lambda: self.spectro_dialog("excited"),
+                     tip="S1/T1 geometry, absorption, emission, Stokes shift, reorganization energies")
+        self._action(uv_vis, "Conformer-averaged UV/Vis and ECD (sTDA-xTB)…",
+                     lambda: self.spectro_dialog("conformers"),
+                     tip="Boltzmann (or equally) weighted spectra over conformers or MD snapshots")
+        self._action(uv_vis, "Average the spectra of several runs…", self.combine_spectra_dialog,
+                     tip="Weighted average of existing UV/Vis-ECD results (xTB properties, LR or RT-TDDFT)")
         electronic = tools.addMenu("Electronic structure")
+        self._action(electronic, "XPS core-level shifts (GPAW ΔSCF)…", lambda: self.spectro_dialog("xps"))
+        from snow.gui.app.electronic_dialogs import BaderDialog, FatBandsDialog, StmDialog
+        for text, slot in (("STM images (GPAW, Tersoff-Hamann)…", lambda: self.code_dialog(StmDialog)),
+                           ("STM images (QE pp.x)…", lambda: self.qe_task_dialog("stm")),
+                           ("Fat bands and band unfolding (GPAW)…", lambda: self.code_dialog(FatBandsDialog)),
+                           ("Fat bands (QE projwfc.x)…", lambda: self.qe_task_dialog("fatbands")),
+                           ("Bader charges (GPAW all-electron density)…", lambda: self.code_dialog(BaderDialog)),
+                           ("Bader charges (QE pp.x densities)…", lambda: self.qe_task_dialog("bader"))):
+            self._action(electronic, text, slot)
         self._action(electronic, "Open DOS / projected DOS (projwfc.x, DOSCAR)…", self.open_dos_dialog,
                      tip="Total and projected density of states, d-band centre")
         self._action(electronic, "Open band structure (pw.x, bands.x .gnu, EIGENVAL)…", self.open_bands_dialog,
@@ -810,7 +905,8 @@ class MainWindow(QMainWindow):
         for text, name in (("Add isosurface", "VolumeIsosurface"), ("Add volume slice", "VolumeSlice"),
                            ("Add planar average (work function)", "PlanarAverage"),
                            ("Add density difference", "VolumeArithmetic"),
-                           ("Add charge in atomic spheres", "SphereCharges")):
+                           ("Add charge in atomic spheres", "SphereCharges"),
+                           ("Add Bader charges", "BaderCharges")):
             self._action(electronic, text, lambda _=False, n=name: self.add_modifier_by_name(n))
         porous = tools.addMenu("Porous materials (MOFs, zeolites)")
         self._action(porous, "Import from an open database (MOFX-DB, COD)…", self.database_dialog)
@@ -854,6 +950,8 @@ class MainWindow(QMainWindow):
         self.bookmarks_menu = v.addMenu("Camera bookmarks")
         self.bookmarks_menu.aboutToShow.connect(self._fill_bookmarks_menu)
         v.addSeparator()
+        self._action(v, "Theme…", self.theme_dialog, tip="Presets and custom themes: colors, accent, font size, "
+                     "corner radius, density")
         self._action(v, "Python console", self.show_console, "Ctrl+Shift+P")
         layout_menu = v.addMenu("Layout")
         for name, dock in self.docks.items():
@@ -971,9 +1069,13 @@ class MainWindow(QMainWindow):
 
     # --- theme ---------------------------------------------------------------------------------
 
-    def apply_theme(self, name):
+    def apply_theme(self, name, save=True):
+        """Apply a theme (preset or custom name, or a Theme being edited); save: remember it (and as the last
+        dark or light theme, for the toolbar switch)."""
         t = theme.apply(QApplication.instance(), name)
-        self.settings_store.setValue("theme", name)
+        if save:
+            self.settings_store.setValue("theme", t.name)
+            self.settings_store.setValue(f"theme_last_{'dark' if t.dark else 'light'}", t.name)
         for a in self.toolbar.actions():
             if a.property("icon_name"):
                 a.setIcon(icons.icon(a.property("icon_name")))
@@ -987,7 +1089,13 @@ class MainWindow(QMainWindow):
         self.display.set_background(t.viewport_bottom, t.viewport_top)
 
     def toggle_theme(self):
-        self.apply_theme("light" if theme.current().dark else "dark")
+        """Switch between the last dark and the last light theme used."""
+        other = "light" if theme.current().dark else "dark"
+        self.apply_theme(self.settings_store.value(f"theme_last_{other}", other))
+
+    def theme_dialog(self):
+        from snow.gui.app.theme_dialog import ThemeDialog
+        ThemeDialog(self).exec()
 
     def _update_theme_icon(self):
         name = "sun" if theme.current().dark else "moon"
@@ -1250,6 +1358,24 @@ class MainWindow(QMainWindow):
         dialog.exec()
         self._start_requested(dialog)
 
+    def qe_task_dialog(self, task="post"):
+        from snow.gui.app.qe_task_dialog import QETaskDialog
+        if self.output is None:
+            QMessageBox.information(self, "Quantum ESPRESSO", "Load a structure first.")
+            return
+        dialog = QETaskDialog(self.output, self._run_parent(), self, task)
+        dialog.exec()
+        self._start_requested(dialog)
+
+    def qe_neb_dialog(self):
+        from snow.gui.app.qe_neb_dialog import QENebDialog
+        if self.output is None:
+            QMessageBox.information(self, "Quantum ESPRESSO NEB", "Load the initial (and final) structures first.")
+            return
+        dialog = QENebDialog(self.output, self._run_parent(), self)
+        dialog.exec()
+        self._start_requested(dialog)
+
     def electronic_workflow_dialog(self):
         from snow.gui.app.workflow_dialog import ElectronicWorkflowDialog
         if self.output is None:
@@ -1360,6 +1486,20 @@ class MainWindow(QMainWindow):
         dialog.built.connect(lambda frame, name: self._open_built(dialog, frame, name))
         dialog.exec()
 
+    def interface_dialog(self, mode="heterostructure"):
+        from snow.gui.app.interface_dialogs import open_interface_dialog
+        open_interface_dialog(self, mode)
+
+    def pbc_enforce_dialog(self):
+        from snow.gui.app.interface_dialogs import open_pbc_enforce_dialog
+        open_pbc_enforce_dialog(self)
+
+    def solvate_dialog(self):
+        from snow.gui.app.solvate_dialog import SolvateDialog
+        dialog = SolvateDialog(self.output, self)
+        dialog.built.connect(lambda frame, name: self._open_built(dialog, frame, name))
+        dialog.exec()
+
     def _open_built(self, dialog, frame, name):
         path = save_built(frame, name)
         if self.open_file(path):
@@ -1403,6 +1543,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, f"Cannot start {code}", f"{' '.join(argv)}\n\n{err}")
             return
         self.live_process = process
+        run.directory = directory       # the run folder (the followed file may be in a subfolder of it)
         self.live_run = run
         self.live_source = None
         if self.live_panel is None:
@@ -1814,6 +1955,8 @@ class MainWindow(QMainWindow):
         data["annotations"] = list(self.viewport.annotations)
         if getattr(self, "camera_path", None) is not None and self.camera_path.keyframes:
             data["camera_path"] = self.camera_path.to_dict()
+        if getattr(self, "movie_tracks", None):
+            data["movie_tracks"] = self.movie_tracks
         H.save_session(path, data)
         self._add_recent(path, "session")
         self.statusBar().showMessage(f"Session saved to {path}", 5000)
@@ -1865,6 +2008,7 @@ class MainWindow(QMainWindow):
         if data.get("camera_path"):
             from snow.gui.core.camera_path import CameraPath
             self.camera_path = CameraPath.from_dict(data["camera_path"])
+        self.movie_tracks = data.get("movie_tracks")
         if data.get("bookmarks"):
             marks = self._bookmarks()
             marks.update(data["bookmarks"])
@@ -2082,11 +2226,15 @@ class MainWindow(QMainWindow):
             layout.addWidget(button)
 
     def spectro_dialog(self, kind):
-        from snow.gui.app.spectro_dialogs import ExafsDialog, XpsDialog
+        from snow.gui.app.spectro_dialogs import (ConformerSpectraDialog, ExafsDialog, ExcitedStateDialog,
+                                                  RegcDialog, RtTddftDialog, UvVisDialog, XpsDialog)
         if self.output is None:
             QMessageBox.information(self, "Spectroscopy", "Load a structure or trajectory first.")
             return
-        dialog = (ExafsDialog if kind == "exafs" else XpsDialog)(self.output, self._run_parent(), self)
+        dialog = {"exafs": ExafsDialog, "xps": XpsDialog, "uvvis": UvVisDialog, "rt": RtTddftDialog,
+                  "conformers": ConformerSpectraDialog, "excited": ExcitedStateDialog,
+                  "regc": RegcDialog}[kind](self.output, self._run_parent(),
+                                                                                    self)
         dialog.exec()
         self._start_requested(dialog)
 
@@ -2106,10 +2254,34 @@ class MainWindow(QMainWindow):
 
     def open_results_dialog(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open results", self._last_dir(),
-                                              "pySNOW results (vib.json phonons.json neb.json adsorption.json props.json "
-                                              "dataset.json *.json)")
+                                              "pySNOW results (vib.json phonons.json neb.json adsorption.json props.json uvvis.json "
+                                              "dataset.json regc.json thermal.json *_diffusion.json *.json)")
         if path:
             self.show_results(path)
+
+    def combine_spectra_dialog(self):
+        """Average the UV/Vis-ECD spectra of several result files (one conformer each) into conformers.json."""
+        import json
+        from snow.gui.core.conformers import combine_files
+        paths, _ = QFileDialog.getOpenFileNames(self, "Spectra to average (one per conformer)", self._last_dir(),
+                                                "Spectra (props.json uvvis.json *.json)")
+        if not paths:
+            return
+        if len(paths) < 2:
+            QMessageBox.information(self, "Average spectra", "Choose at least two result files.")
+            return
+        try:
+            data = combine_files(paths)
+        except (OSError, ValueError, KeyError) as err:
+            QMessageBox.critical(self, "Average spectra", str(err))
+            return
+        out, _ = QFileDialog.getSaveFileName(self, "Save the averaged spectra",
+                                             os.path.join(os.path.dirname(os.path.dirname(paths[0])),
+                                                          "conformers.json"), "pySNOW results (*.json)")
+        if out:
+            with open(out, "w") as f:
+                json.dump(data, f)
+            self.show_results(out)
 
     def isomers_dialog(self):
         if self.pipeline.source is None:
@@ -2207,6 +2379,13 @@ class MainWindow(QMainWindow):
         self.panel.refresh(select=len(self.pipeline.modifiers) - 1)
         self._schedule_evaluation()
 
+    def movie_queue(self):
+        """The queue of the movies exported in the background (created at the first one)."""
+        if getattr(self, "_movie_queue", None) is None:
+            from snow.gui.app.movie_queue import MovieQueue
+            self._movie_queue = MovieQueue(self)
+        return self._movie_queue
+
     def movie_dialog(self):
         if self.output is None:
             QMessageBox.information(self, "Export movie", "Load a structure or trajectory first.")
@@ -2233,6 +2412,30 @@ class MainWindow(QMainWindow):
                 "source": self.pipeline.source, "frame": self.output, "evaluate": evaluate,
                 "goto": lambda i: self.anim.slider.setValue(int(i)), "show": self.viewport.show_frame,
                 "picks": lambda: self.viewport.picks, "add": add}
+
+    def optimade_dialog(self):
+        from snow.gui.app.optimade_dialog import OptimadeDialog
+        OptimadeDialog(self).exec()
+
+    def structure_map_dialog(self):
+        from snow.gui.app.structure_map import show_structure_map
+        show_structure_map(self)
+
+    def diffusion_dialog(self):
+        from snow.gui.app.diffusion_dialog import diffusion_dialog
+        diffusion_dialog(self)
+
+    def thermal_dialog(self):
+        from snow.gui.app.thermal_dialog import thermal_conductivity_dialog
+        thermal_conductivity_dialog(self)
+
+    def blender_dialog(self):
+        from snow.gui.app.blender_dialog import blender_dialog
+        blender_dialog(self)
+
+    def pipeline_report_dialog(self):
+        from snow.gui.app.report_dialog import pipeline_report_dialog
+        pipeline_report_dialog(self)
 
     def command_palette(self):
         from snow.gui.app.command_palette import show_palette
@@ -2537,6 +2740,8 @@ class MainWindow(QMainWindow):
         """No title bar for docks shown as tabs (the tab names them) or in compact mode; floating docks keep it."""
         compact = getattr(self, "compact_action", None) is not None and self.compact_action.isChecked()
         for dock in self.docks.values():
+            if dock is self.docks["Data inspector"]:      # keeps its collapsible title bar
+                continue
             tabbed = any(d.isVisible() for d in self.tabifiedDockWidgets(dock))
             hide = not dock.isFloating() and (tabbed or compact)
             current = dock.titleBarWidget()
@@ -2547,9 +2752,40 @@ class MainWindow(QMainWindow):
             elif not hide and current is not None:
                 dock.setTitleBarWidget(None)
 
+    def set_inspector_collapsed(self, collapsed):
+        """Minimize the data inspector / results dock to its title bar (▲ shows it again); remembered."""
+        dock = self.docks["Data inspector"]
+        collapsed = bool(collapsed)
+        if collapsed and self.inspector.isVisible() and self.inspector.height() > 40:
+            self._inspector_height = self.inspector.height() + self.inspector_title.sizeHint().height()
+        self.inspector_title.set_collapsed(collapsed)
+        self.inspector.setVisible(not collapsed)
+        if collapsed:
+            dock.setMaximumHeight(self.inspector_title.sizeHint().height() + 2)
+        else:
+            dock.setMaximumHeight(16777215)
+            dock.show()
+            QTimer.singleShot(0, lambda: self.resizeDocks([dock], [max(200, self._inspector_height)], Qt.Vertical))
+        self.settings_store.setValue(INSPECTOR_COLLAPSED_KEY, collapsed)
+
+    def _inspector_tab_shown(self, index):
+        """A results/run panel was shown while the inspector is minimized: say so in its title bar."""
+        if index < 0 or not self.inspector_title.collapsed:
+            return
+        name = self.inspector.tabText(index)
+        if name not in self._fixed_inspector_tabs:
+            self.inspector_title.set_note(f"{name} ready — ▲ to show")
+
     def toggle_maximize_inspector(self):
         if self._maximized is not None:
-            return self._maximize(())
+            result = self._maximize(())
+            if getattr(self, "_collapsed_before_maximize", False):    # back to minimized, as before
+                self.set_inspector_collapsed(True)
+            self._collapsed_before_maximize = False
+            return result
+        self._collapsed_before_maximize = self.inspector_title.collapsed
+        if self.inspector_title.collapsed:
+            self.set_inspector_collapsed(False)
         return self._maximize(("Data inspector",))
 
     def toggle_maximize_viewport(self):
@@ -2592,10 +2828,11 @@ class MainWindow(QMainWindow):
         if state is not None:
             self.restoreState(state, LAYOUT_VERSION)
         self.console_dock.setVisible(False)          # never start the console by itself
+        self.set_inspector_collapsed(str(st.value(INSPECTOR_COLLAPSED_KEY, "true")).lower() == "true")
         compact = str(st.value("layout/compact", "false")).lower() == "true"
         self.compact_action.setChecked(compact)
         self.set_compact(compact)
-        delta = int(st.value("layout/font_delta", 0) or 0)
+        delta = float(st.value(FONT_KEY, DEFAULT_FONT_OFFSET))
         if delta:
             self.change_font_size(delta, absolute=True)
 
@@ -2618,6 +2855,7 @@ class MainWindow(QMainWindow):
         self.docks["Data inspector"].raise_()
         self.resizeDocks([self.docks["Pipeline"]], [380], Qt.Horizontal)
         self.resizeDocks([self.docks["Data inspector"]], [300], Qt.Vertical)
+        self.set_inspector_collapsed(True)
 
     def set_compact(self, on):
         on = bool(on)
@@ -2632,16 +2870,18 @@ class MainWindow(QMainWindow):
         self._update_dock_titles()
 
     def change_font_size(self, step, absolute=False):
-        """Interface font: step +1/-1 point, 0 resets; absolute: set the offset from the default."""
+        """Interface font: step +1/-1 point, 0 resets (to the default, a point below the system font); absolute:
+        set the offset from the system font."""
         app = QApplication.instance()
-        if not hasattr(self, "_base_font_size"):
-            self._base_font_size = app.font().pointSizeF()
-        current = int(self.settings_store.value("layout/font_delta", 0) or 0)
-        delta = step if absolute else (0 if step == 0 else max(-4, min(10, current + step)))
+        if app.property("snow_base_font_size") is None:      # the system font, before any offset (once per app)
+            app.setProperty("snow_base_font_size", app.font().pointSizeF())
+        self._base_font_size = float(app.property("snow_base_font_size"))
+        current = float(self.settings_store.value(FONT_KEY, DEFAULT_FONT_OFFSET))
+        delta = step if absolute else (DEFAULT_FONT_OFFSET if step == 0 else max(-4, min(10, current + step)))
         font = app.font()
-        font.setPointSizeF(self._base_font_size + delta)
+        font.setPointSizeF(max(6.0, self._base_font_size + delta))
         app.setFont(font)                 # propagated to the widgets without a font of their own
-        self.settings_store.setValue("layout/font_delta", delta)
+        self.settings_store.setValue(FONT_KEY, delta)
         if not absolute:
             self.statusBar().showMessage(f"Interface font {font.pointSizeF():g} pt", 3000)
 

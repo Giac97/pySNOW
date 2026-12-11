@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDoubleSpinBo
 from PySide6.QtGui import QColor
 
 from snow.gui.core.scalebar import POSITIONS, STYLES, UNITS, ScaleBarStyle
+from snow.gui.app import theme
 
 
 class ScaleBarOptions(QGroupBox):
@@ -82,7 +83,7 @@ class ScaleBarOptions(QGroupBox):
         form.addRow("Color", row)
         self.note = QLabel()
         self.note.setWordWrap(True)
-        self.note.setStyleSheet("color: #e0a030;")
+        theme.set_status(self.note, "warning")
         self.note.setVisible(False)
         form.addRow(self.note)
         for w in (self.kind, self.position, self.units):

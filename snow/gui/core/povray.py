@@ -65,6 +65,8 @@ class PovOptions:
     cell_radius: float = 0.04
     cell_color: tuple = (0.75, 0.75, 0.8)
     threads: int = 0                 # POV-Ray render threads (+WT); 0 = all the cores (POV-Ray's default)
+    focal_blur: float = 0.0          # depth of field (perspective): aperture as a fraction of the focal distance
+    focal_distance: float = 0.0      # distance in focus along the view (0: the focal point of the camera)
 
 
 @dataclass
@@ -161,8 +163,14 @@ def scene_text(scene: PovScene, camera: PovCamera, options: PovOptions) -> str:
                    f"right <{-h * aspect:.5f},0,0> up <0,{h:.5f},0> }}")
     else:
         h_angle = 2 * np.degrees(np.arctan(np.tan(np.radians(camera.view_angle) / 2) * aspect))
+        blur = ""
+        if options.focal_blur > 0:      # depth of field: blurred in front of and behind the focus plane
+            samples = {"Draft": 12, "Good": 36, "Best": 96}.get(options.quality, 36)
+            sharp = pos + view_dir * (options.focal_distance if options.focal_distance > 0 else distance)
+            blur = (f" aperture {options.focal_blur * distance:.5f} blur_samples {samples} "
+                    f"focal_point {_v(sharp)} confidence 0.9 variance 1/256")
         out.append(f"camera {{ perspective location {_v(pos)} look_at {_v(focal)} sky {_v(up)} "
-                   f"right <{-aspect:.5f},0,0> up <0,1,0> angle {h_angle:.5f} }}")
+                   f"right <{-aspect:.5f},0,0> up <0,1,0> angle {h_angle:.5f}{blur} }}")
 
     if options.background_top is not None and not options.transparent and not camera.parallel:
         # vertical gradient as in the viewport: map the visible range of directions along 'up' to [0, 1]

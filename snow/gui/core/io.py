@@ -277,7 +277,8 @@ class RunOutputSource(Source):
                "lammps-dump": ("snow.gui.core.lammps_output", "read_lammps_run"),
                "lammps-log": ("snow.gui.core.lammps_output", "read_lammps_run"),
                "ase-run": ("snow.gui.core.ase_run", "read_ase_run"),
-               "neb-band": ("snow.gui.core.ase_tasks", "read_neb")}
+               "neb-band": ("snow.gui.core.ase_tasks", "read_neb"),
+               "qe-neb": ("snow.electronic.qe_neb", "read_neb_run")}
 
     def __init__(self, path, fmt="qe-out"):
         super().__init__(path)
@@ -302,6 +303,17 @@ class RunOutputSource(Source):
     @property
     def n_frames(self):
         return len(self.output.steps)
+
+    def _run_arrays(self):
+        """(energies, max forces) of all the steps, cached until the run grows (reading every frame of a long run
+        would otherwise recompute them for each frame)."""
+        steps = self.output.steps
+        cache = getattr(self, "_run_cache", None)
+        if cache is None or cache[0] != len(steps) or cache[1] is not steps:
+            energies = np.array([s.energy if s.energy is not None else np.nan for s in steps])
+            forces = [s.max_force() for s in steps] if len(energies) > 1 and np.isfinite(energies).any() else []
+            self._run_cache = cache = (len(steps), steps, energies, forces)
+        return cache[2], cache[3]
 
     def _read_frame(self, i):
         from snow.gui.core.frame import DataTable
@@ -338,11 +350,10 @@ class RunOutputSource(Source):
             frame.tables["SCF convergence"] = DataTable(
                 "SCF convergence", np.arange(1, len(step.scf_accuracy) + 1, dtype=float),
                 {out.scf_label: np.asarray(step.scf_accuracy)}, "SCF iteration", out.scf_label, log_y=True)
-        energies = np.array([s.energy if s.energy is not None else np.nan for s in out.steps])
+        energies, forces = self._run_arrays()
         if len(energies) > 1 and np.isfinite(energies).any():
             frame.tables["Run: energy"] = DataTable("Run: energy", np.arange(len(energies), dtype=float),
                                                     {"E - E₀ (eV)": energies - first_energy}, "Step", "E - E₀ (eV)")
-            forces = [s.max_force() for s in out.steps]
             if all(f is not None for f in forces) and max(forces) > 0:
                 frame.tables["Run: max force"] = DataTable("Run: max force", np.arange(len(forces), dtype=float),
                                                            {"Max force (eV/Å)": np.array(forces)}, "Step",

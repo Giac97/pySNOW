@@ -7,10 +7,18 @@
           (core-hole dataset generated on the fly) minus the ground state; shifts relative to the lowest -> xps.json.
           Relative shifts only (absolute binding energies need a reference); full core hole (charge +1) for
           molecules, excited core hole (neutral, xch) for periodic systems.
+* UV/Vis and ECD   linear-response TDDFT (Casida) with GPAW on a real-space grid: excitation energies, oscillator
+          strengths and rotatory strengths (velocity gauge, origin independent) -> uvvis.json, the same 'uvvis' block
+          as the sTDA-xTB spectra of the xTB properties run (snow.gui.core.xtb_tasks).
 """
+
+import ast
+import os
+import re
 
 import numpy as np
 
+from snow.electronic.workflow import read_text as _read
 from snow.gui.core.fields import Field
 
 # ============================================================================================
@@ -226,19 +234,32 @@ def record(atoms, step, energy, kind):
         out.write('\\n'.join(lines) + '\\n')
 
 
+def _old_gpaw_with_new_ase():
+    """GPAW < 23 calls ASE's IOContext.openfile(file) without the comm argument that newer ASE requires."""
+    import inspect
+    from ase.parallel import world
+    from ase.utils import IOContext
+    from gpaw.atom.all_electron import AllElectron
+    comm = inspect.signature(IOContext.openfile).parameters.get('comm')
+    if comm is not None and comm.default is inspect.Parameter.empty:
+        AllElectron.openfile = lambda self, file, comm=None, mode='w': IOContext.openfile(
+            self, file, world if comm is None else comm, mode)
+
+
 def core_hole_dataset():
-    name = f'{element}.fch{level}.{xc}'
+    name =f'{element}.fch{level}.{xc}'
     if not os.path.exists(name):
         from gpaw.atom.configurations import parameters
         from gpaw.atom.generator import Generator
-        n, l = int({level!r}[0]), 'spdf'.index({level!r}[1])
+        _old_gpaw_with_new_ase()
+        n, l =int({level!r}[0]), 'spdf'.index({level!r}[1])
         Generator({element!r}, {xc!r}, scalarrel=True, corehole=(n, l, 1.0), txt=None).run(
             name='fch{level}', write_xml=True, **parameters[{element!r}])
         print(f'core-hole dataset {{name}} generated', flush=True)
 
 
 def calculator(**extra):
-    params = dict({params}, txt=None)
+    params = dict({params}, txt='gpaw_ground.txt')
     params.update(extra)
     return GPAW(**params)
 
@@ -262,7 +283,7 @@ for k, (atom, equivalent) in enumerate(SITES.items(), 1):
         print('Stopped on request', flush=True)
         break
     excited = atoms.copy()
-    excited.calc = calculator(setups={{int(atom): 'fch{level}'}}, {hole_args})
+    excited.calc = calculator(setups={{int(atom): 'fch{level}'}}, {hole_args}, txt=f'gpaw_site_{{atom}}.txt')
     energy = excited.get_potential_energy()
     record(excited, k, energy, 'core_hole')
     results['sites'].append({{'atom': int(atom), 'equivalent': list(map(int, equivalent)),
@@ -331,5 +352,770 @@ def xps_spectrum(shifts, weights, grid, width=0.4):
     return (w[None, :] * np.exp(-0.5 * ((grid[:, None] - s[None, :]) / sigma) ** 2)).sum(axis=1)
 
 
+# ============================================================================================
+# UV/Vis absorption and ECD by linear-response TDDFT (GPAW)
+# ============================================================================================
+
+def tddft_fields():
+    return [
+        Field("xc", "choice", "PBE", choices=["PBE", "LDA", "RPBE", "PBEsol", "revPBE"], label="Functional",
+              tooltip="Ground state and response kernel (semilocal functionals underestimate charge-transfer and "
+                      "Rydberg excitations)"),
+        Field("h", "float", 0.2, label="Grid spacing (Å)", minimum=0.1, maximum=0.35),
+        Field("vacuum", "float", 5.0, label="Vacuum around the molecule (Å)", minimum=3.0, maximum=15.0),
+        Field("charge", "int", 0, label="Total charge", minimum=-10, maximum=10),
+        Field("emax", "float", 8.0, label="Kohn-Sham transitions up to (eV)", minimum=2.0, maximum=30.0,
+              tooltip="Occupied → empty transitions in this window form the basis of the response (more: more "
+                      "accurate and slower)"),
+        Field("bands", "int", 300, label="Bands (% of the occupied ones)", minimum=120, maximum=2000,
+              tooltip="Empty states for the transitions: raise it if the spectrum stops below the energy window"),
+        Field("n_states", "int", 50, label="Excited states kept", minimum=1, maximum=100000),
+        Field("analyze", "int", 3, label="Hole/electron densities of the first states", minimum=0, maximum=50,
+              tooltip="Cube files of the hole, the electron and their difference, with the charge-transfer "
+                      "distance and the hole-electron overlap (0: only the dominant orbital pairs)"),
+    ]
+
+
+# record() (trajectory frames on rank 0) and calculator() of the molecular GPAW scripts (TDDFT, RT-TDDFT); the
+# braces are doubled for str.format
+_MOLECULE_HELPERS = '''
+
+def record(atoms, step, energy, kind):
+    if world.rank:
+        return
+    lines = [str(len(atoms)), f'Properties=species:S:1:pos:R:3 energy={{energy:.8f}} fmax=0.0 stage=1 kind={{kind}} '
+             f'step={{step}} pbc="F F F"']
+    lines += [f'{{s}} {{p[0]:.8f}} {{p[1]:.8f}} {{p[2]:.8f}}' for s, p in zip(atoms.get_chemical_symbols(), atoms.positions)]
+    with open(TRAJECTORY, 'a') as out:
+        out.write('\\n'.join(lines) + '\\n')
+
+
+def calculator(**params):
+    try:        # GPAW >= 25: linear response and time propagation need the legacy calculator
+        return GPAW(legacy_gpaw=True, **params)
+    except TypeError:
+        return GPAW(**params)
+
+
+if world.rank == 0 and os.path.exists(TRAJECTORY):
+    os.remove(TRAJECTORY)
+'''
+
+
+TDDFT_SCRIPT = '''"""UV/Vis absorption and ECD by linear-response TDDFT, generated by pySNOW.
+
+GPAW {xc}, real-space grid h = {h:g} Å; Casida equation on the Kohn-Sham transitions up to {emax:g} eV.
+Oscillator strengths in the length gauge, rotatory strengths in the velocity gauge (origin independent),
+10^-40 esu^2 cm^2.
+"""
+
+import json
+import math
+import os
+
+import numpy as np
+from ase.io import read, write
+from ase.parallel import parprint, world
+from ase.units import Hartree
+from gpaw import GPAW
+from gpaw.lrtddft import LrTDDFT
+
+STOP_FILE = {stop_file!r}
+TRAJECTORY = 'uvvis.extxyz'
+''' + _MOLECULE_HELPERS + '''parprint('pySNOW run: UV/Vis and ECD spectra (GPAW LR-TDDFT, {xc})', flush=True)
+atoms = read('structure.xyz')
+atoms.pbc = False
+atoms.center(vacuum={vacuum:g})
+parprint('[stage 1/5] ground state (SCF)', flush=True)
+atoms.calc = calculator(mode='fd', h={h:g}, xc={xc!r}, charge={charge}, txt='ground_state.txt')
+energy = atoms.get_potential_energy()
+record(atoms, 0, energy, 'ground_state')
+parprint(f'ground state: E = {{energy:.6f}} eV', flush=True)
+if STOP_FILE and os.path.exists(STOP_FILE):
+    parprint('Stopped on request', flush=True)
+    raise SystemExit
+# empty states for the transitions at fixed ground-state density (the highest few are left unconverged)
+occupied = math.ceil(atoms.calc.get_number_of_electrons() / 2)
+nbands = max(occupied + 4, math.ceil({bands} / 100 * occupied))
+parprint(f'[stage 2/5] empty states: {{nbands}} bands ({{occupied}} occupied) at fixed density', flush=True)
+calc = atoms.calc.fixed_density(nbands=nbands, convergence={{'bands': nbands - max(2, nbands // 10)}},
+                                txt='empty_states.txt')
+parprint('[stage 3/5] Kohn-Sham transitions', flush=True)
+lr_log = open('lrtddft.txt', 'w', buffering=1) if world.rank == 0 else None     # line buffered: progress
+lr = LrTDDFT(calc, xc={xc!r}, restrict={{'energy_range': {emax:g}}}, txt=lr_log)
+parprint(f'[stage 4/5] response matrix: {{len(lr.kss)}} Kohn-Sham transitions up to {emax:g} eV', flush=True)
+lr.diagonalize()
+parprint('[stage 5/5] spectra', flush=True)
+states = [ex for ex in lr if ex.energy > 0][:{n_states}]
+energies = [float(ex.energy * Hartree) for ex in states]
+uvvis = {{'energies_eV': energies, 'wavelengths_nm': [1239.84198 / e for e in energies],
+          'f_osc': [float(ex.get_oscillator_strength()[0]) for ex in states],
+          'rotatory_strengths': [float(ex.get_rotatory_strength('v')) for ex in states]}}
+
+
+def weights(ex):
+    w = np.abs(np.asarray(ex.f, dtype=complex)) ** 2
+    return w / w.sum()
+
+
+def orbital(band):
+    return ('H' if band == occupied - 1 else f'H-{{occupied - 1 - band}}') if band < occupied else \
+        ('L' if band == occupied else f'L+{{band - occupied}}')
+
+
+uvvis['transitions'] = []
+for ex in states:          # dominant Kohn-Sham pairs of every excitation
+    w = weights(ex)
+    uvvis['transitions'].append([[f'{{orbital(lr.kss[j].i)}}→{{orbital(lr.kss[j].j)}}', round(100 * float(w[j]), 1)]
+                                 for j in np.argsort(w)[::-1][:3]])
+analysis = []
+cell = atoms.cell.array
+for k, ex in enumerate(states[:{analyze}], 1):      # hole and electron densities, charge-transfer distance
+    parprint(f'transition analysis of state {{k}}', flush=True)
+    w = weights(ex)
+    rho_h = rho_e = 0.0
+    for j in np.flatnonzero(w > 0.01):
+        ks = lr.kss[j]
+        rho_h = rho_h + w[j] * np.abs(calc.get_pseudo_wave_function(band=ks.i, spin=ks.pspin)) ** 2
+        rho_e = rho_e + w[j] * np.abs(calc.get_pseudo_wave_function(band=ks.j, spin=ks.pspin)) ** 2
+    frac = np.stack(np.meshgrid(*[np.arange(n) / n for n in rho_h.shape], indexing='ij'), axis=-1)
+    r = frac @ cell
+    c_h = (rho_h[..., None] * r).sum(axis=(0, 1, 2)) / rho_h.sum()
+    c_e = (rho_e[..., None] * r).sum(axis=(0, 1, 2)) / rho_e.sum()
+    overlap = float(np.sqrt(rho_h * rho_e).sum() / np.sqrt(rho_h.sum() * rho_e.sum()))
+    entry = {{'state': k, 'd_ct': float(np.linalg.norm(c_e - c_h)), 'overlap': overlap,
+             'hole_centroid': c_h.tolist(), 'electron_centroid': c_e.tolist()}}
+    if world.rank == 0:
+        for name, data in (('hole', rho_h), ('electron', rho_e), ('difference', rho_e - rho_h)):
+            write(f'state{{k}}_{{name}}.cube', atoms, data=data, parallel=False)   # rank 0 only: no barrier
+            entry[name] = f'state{{k}}_{{name}}.cube'
+    analysis.append(entry)
+uvvis['analysis'] = analysis
+results = {{'pysnow_results': 'uvvis', 'method': 'LR-TDDFT (GPAW, {xc})', 'xc': {xc!r}, 'h': {h:g},
+           'energy_range_eV': {emax:g}, 'charge': {charge}, 'ground_energy_eV': float(energy),
+           'elements': atoms.get_chemical_symbols(), 'positions': atoms.positions.tolist(), 'uvvis': uvvis}}
+if world.rank == 0:
+    with open('uvvis.json', 'w') as out:
+        json.dump(results, out)
+lr.write('lrtddft.dat.gz')          # on every rank: it ends with an MPI barrier
+record(atoms, 1, energy, 'excitations')
+for k, (e, f, r) in enumerate(zip(energies, uvvis['f_osc'], uvvis['rotatory_strengths']), 1):
+    parprint(f'{{k:4d}}  {{e:8.3f}} eV  {{1239.84198 / e:8.1f}} nm  f = {{f:.4f}}  R = {{r:+.3f}}', flush=True)
+parprint('UV/Vis and ECD: excitations written to uvvis.json', flush=True)
+del lr          # writes its timings now, while lrtddft.txt is still open
+'''
+
+
+TDDFT_STAGES = ["Ground state", "Empty states", "Kohn-Sham transitions", "Response matrix", "Spectra"]
+_ITER = re.compile(r"^iter:\s+(\d+)\s+\S+\s+([-+\d.]+)c?\s*([-+\d.]+)?c?\s*([-+\d.]+)?c?")
+
+
+_SCF_CACHE = {}
+
+
+def _gpaw_scf(path):
+    """(iterations, energies, log10 eigenstate errors, log10 density errors, (eigenstate, density) targets in
+    log10, converged) of a GPAW text output being written (parsed again only when the file changes: the live
+    panel asks every tick)."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    key = (os.path.abspath(path), stat.st_size, stat.st_mtime_ns)
+    scf = _SCF_CACHE.get(key)
+    if scf is None:
+        try:
+            with open(path, errors="replace") as f:
+                scf = _parse_gpaw_scf(f.read())
+        except OSError:
+            return None
+        if len(_SCF_CACHE) > 32:
+            _SCF_CACHE.clear()
+        _SCF_CACHE[key] = scf
+    return tuple(list(x) if isinstance(x, list) else x for x in scf)      # the callers may modify the lists
+
+
+def _parse_gpaw_scf(text):
+    its, energy, eig, dens = [], [], [], []
+    for line in text.splitlines():
+        m = _ITER.match(line)
+        if m:
+            its.append(int(m.group(1)))
+            energy.append(float(m.group(2)))
+            eig.append(float(m.group(3)) if m.group(3) else np.nan)
+            dens.append(float(m.group(4)) if m.group(4) else np.nan)
+    nval = re.search(r"Number of valence electrons:\s*([\d.]+)", text)
+    nval = float(nval.group(1)) if nval else 1.0
+    targets = []
+    for key in (r"\[eigenst\]ate change:\s*([\deE.+-]+)", r"\[dens\]ity change:\s*([\deE.+-]+)"):
+        m = re.search(key, text)
+        targets.append(float(np.log10(float(m.group(1)) * nval)) if m else None)
+    return its, energy, eig, dens, targets, "Converged after" in text
+
+
+def tddft_progress(directory):
+    """Live state of a UV/Vis-ECD run (the files of uvvis.py): {'stages': [(name, state, detail)], 'plot':
+    {title, x, y, ylabel, target} or None, 'fraction': 0-1 of the active stage or None, 'eta': text,
+    'files': [paths followed]}. States: done, active, pending, error."""
+    join = lambda name: os.path.join(directory, name)          # noqa: E731
+    try:
+        with open(join("run.log"), errors="replace") as f:
+            log = f.read()
+    except OSError:
+        log = ""
+    reached = [int(m) for m in re.findall(r"^\[stage (\d)/5\]", log, re.M)]
+    current = max(reached) if reached else 1
+    finished = "excitations written to uvvis.json" in log
+    failed = "Traceback" in log and not finished
+    stages = []
+    plot, fraction, eta = None, None, ""
+    gs, es = _gpaw_scf(join("ground_state.txt")), _gpaw_scf(join("empty_states.txt"))
+    try:
+        with open(join("lrtddft.txt"), errors="replace") as f:
+            lr = f.read()
+    except OSError:
+        lr = ""
+    n_kss = re.search(r"KSS (\d+) transitions", lr) or re.search(r"response matrix: (\d+) Kohn-Sham", log)
+    n_kss = int(n_kss.group(1)) if n_kss else None
+    inferred = 1 + bool(gs and gs[5]) + bool(es and es[5]) + bool(n_kss)       # from the files (older logs)
+    current = max(current, inferred)
+    for k, name in enumerate(TDDFT_STAGES, 1):
+        state = "done" if k < current or finished else "active" if k == current else "pending"
+        if failed and state == "active":
+            state = "error"
+        detail = ""
+        if k == 1 and gs and gs[0]:
+            its, energy, eig, dens, targets, conv = gs
+            detail = f"{len(its)} SCF iteration(s), E = {energy[-1]:.5f} eV" + (", converged" if conv else "")
+            if state in ("active", "error"):
+                plot = {"title": "Ground state: density change", "x": its, "y": dens,
+                        "ylabel": "log10 density change", "target": targets[1]}
+                fraction = _approach(dens, targets[1])
+        elif k == 2:
+            m = re.search(r"empty states: (\d+) bands \((\d+) occupied\)", log)
+            if m:
+                detail = f"{m.group(1)} bands ({m.group(2)} occupied)"
+            if es and es[0]:
+                its, energy, eig, dens, targets, conv = es
+                detail += f", {len(its)} iteration(s)" + (", converged" if conv else "")
+                if state in ("active", "error"):
+                    plot = {"title": "Empty states: eigenstate error", "x": its, "y": eig,
+                            "ylabel": "log10 eigenstate error", "target": targets[0]}
+                    fraction = _approach(eig, targets[0])
+        elif k == 3 and n_kss:
+            detail = f"{n_kss} transitions in the energy window"
+        elif k == 4 and n_kss:
+            done = [int(x) for x in re.findall(r"^(?:RPA|XC) kss\[(\d+)\]", lr, re.M)]
+            kinds = 2           # RPA (Coulomb) part, then the kernel of the (semilocal) functional
+            progressed = len(done)
+            total = n_kss * kinds
+            if state in ("active", "error"):
+                fraction = min(1.0, progressed / total) if total else None
+                left = re.findall(r"estimated time left\s+(.+)$", lr, re.M)
+                eta = left[-1].strip() if left else ""
+            detail = f"{min(progressed, total)}/{total} matrix rows" + (" (RPA + XC kernel)" if kinds > 1 else "")
+            if progressed >= total and state == "active":
+                detail += ", diagonalizing"
+        elif k == 5:
+            n = len(re.findall(r"^\s*\d+\s+[\d.]+ eV\s+[\d.]+ nm", log, re.M))
+            detail = f"{n} excited states" if n else ""
+        stages.append((name, state, detail.lstrip(", ")))
+    if fraction is not None and not finished:
+        fraction = min(fraction, 0.99)          # the other criteria (energy...) may still be converging
+    return {"stages": stages, "plot": plot, "fraction": fraction, "eta": eta, "finished": finished,
+            "files": [join(n) for n in ("run.log", "ground_state.txt", "empty_states.txt", "lrtddft.txt")]}
+
+
+def _approach(log_errors, target):
+    """Progress 0-1 of a convergence: how far the log10 error came from its start towards the target."""
+    values = [v for v in log_errors if np.isfinite(v)]
+    if target is None or len(values) < 2:
+        return None
+    start = max(values[:3])
+    if start <= target:
+        return 1.0
+    return float(np.clip((start - values[-1]) / (start - target), 0, 1))
+
+
+def _newest(paths):
+    paths = [p for p in paths if os.path.isfile(p)]
+    return max(paths, key=os.path.getmtime) if paths else None
+
+
+def _scf_plot(path, title):
+    """Density convergence of a GPAW text output for the live plot (None if not started)."""
+    scf = _gpaw_scf(path) if path else None
+    if not scf or len(scf[0]) < 2:
+        return None, None
+    its, energy, eig, dens, targets, conv = scf
+    series = dens if any(np.isfinite(dens)) else eig
+    target = targets[1] if series is dens else targets[0]
+    fraction = None if conv else _approach(series, target)
+    return ({"title": title, "x": its, "y": series, "ylabel": "log10 density change", "target": target},
+            None if fraction is None else min(fraction, 0.99))
+
+
+def xps_progress(directory):
+    """Live state of an XPS run (xps.py): core-hole dataset › ground state › core holes (k/N) › shifts."""
+    import glob
+    log = _read(os.path.join(directory, "run.log"))
+    done = re.findall(r"\[(\d+)/(\d+)\]", log)
+    n_done, total = (int(done[-1][0]), int(done[-1][1])) if done else (0, None)
+    if total is None:
+        m = re.search(r"SITES = (\{.*\})", _read(os.path.join(directory, "xps.py")))
+        try:
+            total = len(ast.literal_eval(m.group(1))) if m else None
+        except Exception:
+            total = None
+    ground = re.search(r"ground state: E = ([-\d.]+)", log)
+    finished = "written to xps.json" in log
+    failed = "Traceback" in log
+    dataset = "generated" in log or ground is not None or any(f.endswith(".PBE") or ".fch" in f
+                                                              for f in os.listdir(directory))
+    phase = 0 if not dataset else 1 if not ground else 2 if not finished else 4
+    names = ["Core-hole dataset", "Ground state", "Core holes", "Shifts"]
+    details = ["", f"E = {ground.group(1)} eV" if ground else "", f"{n_done}/{total or '?'} atoms", ""]
+    stages = []
+    for k, name in enumerate(names):
+        state = "done" if k < phase else "active" if k == phase else "pending"
+        stages.append((name, "error" if failed and state == "active" else state, details[k]))
+    files = [os.path.join(directory, "run.log")] + glob.glob(os.path.join(directory, "gpaw_*.txt"))
+    current = _newest(glob.glob(os.path.join(directory, "gpaw_*.txt")))
+    plot, scf_fraction = _scf_plot(current, f"SCF: {os.path.basename(current or '')}")
+    fraction = None
+    if phase == 2 and total:
+        fraction = min(0.99, (n_done + (scf_fraction or 0)) / total)
+    elif phase == 1:
+        fraction = scf_fraction
+    return {"stages": stages, "plot": plot, "fraction": fraction, "eta": "", "finished": finished,
+             "files": files}
+
+
+def exafs_progress(directory):
+    """Live state of an EXAFS run (exafs.py): FEFF on the absorbers (k/N, in parallel) › average."""
+    log = _read(os.path.join(directory, "run.log"))
+    m = re.search(r"EXAFS with \S+, (\d+) absorbers", log)
+    total = int(m.group(1)) if m else None
+    done = re.findall(r"site (\d+)/(\d+) done", log)
+    n_done = int(done[-1][0]) if done else 0
+    failed_sites = len(re.findall(r"^site .* failed", log, re.M))
+    finished = "written to exafs.json" in log
+    failed = "Traceback" in log
+    started = bool(m)
+    phase = 0 if not started else 1 if not finished else 3
+    detail = f"{n_done}/{total or '?'} absorbers" + (f", {failed_sites} failed" if failed_sites else "")
+    stages = []
+    for k, (name, d) in enumerate((("Clusters", ""), ("FEFF", detail), ("Average", ""))):
+        state = "done" if k < phase else "active" if k == phase else "pending"
+        stages.append((name, "error" if failed and state == "active" else state, d))
+    fraction = min(0.99, n_done / total) if total and phase == 1 else None
+    return {"stages": stages, "plot": None, "fraction": fraction, "eta": "", "finished": finished,
+             "files": [os.path.join(directory, "run.log"), os.path.join(directory, "exafs_progress.extxyz")]}
+
+
+# ============================================================================================
+# UV/Vis absorption and ECD by real-time TDDFT (GPAW LCAO, delta kicks)
+# ============================================================================================
+
+def rt_tddft_fields():
+    return [
+        Field("xc", "choice", "PBE", choices=["PBE", "LDA", "RPBE", "PBEsol", "revPBE"], label="Functional"),
+        Field("basis", "choice", "dzp", choices=["dzp", "szp(dzp)", "sz(dzp)"], label="LCAO basis",
+              tooltip="dzp: double zeta polarized (accurate); szp/sz: faster, rougher spectra"),
+        Field("h", "float", 0.3, label="Grid spacing (Å)", minimum=0.15, maximum=0.4),
+        Field("vacuum", "float", 6.0, label="Vacuum around the molecule (Å)", minimum=3.0, maximum=15.0),
+        Field("charge", "int", 0, label="Total charge", minimum=-10, maximum=10),
+        Field("ecd", "bool", True, label="Three kicks (x, y, z): isotropic absorption and ECD",
+              tooltip="Off: one kick along x only (3× faster, absorption along x, no ECD)"),
+        Field("total_fs", "float", 15.0, label="Propagation time per kick (fs)", minimum=1.0, maximum=200.0,
+              tooltip="Longer: finer spectral resolution (about 4.1 eV·fs / time) and fewer artifacts"),
+        Field("dt_as", "float", 20.0, label="Time step (as)", minimum=2.0, maximum=50.0,
+              tooltip="20 as is fine for the visible/UV; smaller for high energies"),
+        Field("width", "float", 0.1, label="Gaussian broadening σ (eV)", minimum=0.02, maximum=1.0,
+              tooltip="Of the stored spectra; the panel can broaden further (not less)"),
+        Field("emax", "float", 10.0, label="Spectrum up to (eV)", minimum=2.0, maximum=40.0),
+    ]
+
+
+RT_SCRIPT = '''"""UV/Vis absorption and ECD by real-time TDDFT (GPAW LCAO), generated by pySNOW.
+
+GPAW {xc}, LCAO {basis} basis, grid h = {h:g} Å; delta kicks of 1e-5 a.u. along {directions}, {total_fs:g} fs
+propagations with {dt_as:g} as steps; spectra with Gaussian broadening sigma = {width:g} eV.
+"""
+
+import json
+import os
+
+import numpy as np
+from ase.io import read
+from ase.parallel import parprint, world
+from gpaw import GPAW
+from gpaw.lcaotddft import LCAOTDDFT
+from gpaw.lcaotddft.dipolemomentwriter import DipoleMomentWriter
+from gpaw.lcaotddft.magneticmomentwriter import MagneticMomentWriter
+from gpaw.tddft.spectrum import photoabsorption_spectrum, rotatory_strength_spectrum
+
+STOP_FILE = {stop_file!r}
+TRAJECTORY = 'rt_tddft.extxyz'
+DIRECTIONS = {directions_list!r}
+STEPS = {steps}
+N_STAGES = len(DIRECTIONS) + 2
+''' + _MOLECULE_HELPERS + '''parprint('pySNOW run: UV/Vis and ECD spectra (GPAW real-time TDDFT, {xc})', flush=True)
+atoms = read('structure.xyz')
+atoms.pbc = False
+atoms.center(vacuum={vacuum:g})
+parprint(f'[stage 1/{{N_STAGES}}] ground state (LCAO)', flush=True)
+atoms.calc = calculator(mode='lcao', basis={basis!r}, h={h:g}, xc={xc!r}, charge={charge},
+                        convergence={{'density': 1e-12}}, symmetry={{'point_group': False}}, txt='ground_state.txt')
+energy = atoms.get_potential_energy()
+atoms.calc.write('gs.gpw', mode='all')
+record(atoms, 0, energy, 'ground_state')
+parprint(f'ground state: E = {{energy:.6f}} eV', flush=True)
+for k, d in enumerate(DIRECTIONS, 2):
+    if STOP_FILE and os.path.exists(STOP_FILE):
+        parprint('Stopped on request', flush=True)
+        raise SystemExit
+    if os.path.exists(f'dm-{{d}}.dat') and sum(1 for _ in open(f'dm-{{d}}.dat')) >= STEPS + 3:
+        parprint(f'[stage {{k}}/{{N_STAGES}}] kick along {{d}}: already done', flush=True)
+        continue
+    parprint(f'[stage {{k}}/{{N_STAGES}}] kick along {{d}}: {{STEPS}} steps', flush=True)
+    td = LCAOTDDFT('gs.gpw', txt=f'td-{{d}}.out')
+    DipoleMomentWriter(td, f'dm-{{d}}.dat')
+    if len(DIRECTIONS) == 3:
+        MagneticMomentWriter(td, f'mm-{{d}}.dat')
+    kick = [0.0, 0.0, 0.0]
+    kick['xyz'.index(d)] = 1e-5
+    td.absorption_kick(kick)
+    td.propagate({dt_as:g}, STEPS)
+parprint(f'[stage {{N_STAGES}}/{{N_STAGES}}] spectra', flush=True)
+grid = None
+absorption = []
+for d in DIRECTIONS:
+    photoabsorption_spectrum(f'dm-{{d}}.dat', f'spec-{{d}}.dat', width={width:g}, e_max={emax:g}, delta_e=0.01)
+    if world.rank == 0:
+        data = np.loadtxt(f'spec-{{d}}.dat')
+        grid = data[:, 0]
+        absorption.append(data[:, 1 + 'xyz'.index(d)])
+rotatory = None
+if len(DIRECTIONS) == 3:
+    rotatory_strength_spectrum([f'mm-{{d}}.dat' for d in DIRECTIONS], 'rot.dat', width={width:g}, e_max={emax:g},
+                               delta_e=0.01)
+    if world.rank == 0:
+        rotatory = np.loadtxt('rot.dat')[:, 1].tolist()
+if world.rank == 0:
+    uvvis = {{'continuous': True, 'energies_eV': grid.tolist(), 'S_per_eV': np.mean(absorption, axis=0).tolist(),
+              'R_per_eV': rotatory, 'sigma_eV': {width:g}, 'directions': DIRECTIONS}}
+    results = {{'pysnow_results': 'uvvis', 'method': 'RT-TDDFT (GPAW LCAO, {xc})', 'xc': {xc!r}, 'h': {h:g},
+               'basis': {basis!r}, 'total_fs': {total_fs:g}, 'dt_as': {dt_as:g}, 'charge': {charge},
+               'ground_energy_eV': float(energy), 'elements': atoms.get_chemical_symbols(),
+               'positions': atoms.positions.tolist(), 'uvvis': uvvis}}
+    with open('uvvis.json', 'w') as out:
+        json.dump(results, out)
+record(atoms, 1, energy, 'spectra')
+parprint('RT-TDDFT: spectra written to uvvis.json', flush=True)
+'''
+
+
+def rt_tddft_files(frame, settings, stop_file=""):
+    """{file: text} of a real-time TDDFT run (the structure file is written by the caller)."""
+    if frame.box is not None and any(frame.pbc):
+        raise ValueError("Real-time TDDFT here is for molecules and clusters: remove the periodic boundaries")
+    directions = ["x", "y", "z"] if settings["ecd"] else ["x"]
+    steps = max(1, int(round(settings["total_fs"] * 1000 / settings["dt_as"])))
+    script = RT_SCRIPT.format(stop_file=stop_file, directions=", ".join(directions), directions_list=directions,
+                              steps=steps, **settings)
+    return {"rt_tddft.py": script}
+
+
+def rt_tddft_progress(directory):
+    """Live state of a real-time TDDFT run: ground state › kicks (steps written / total) › spectra."""
+    log = _read(os.path.join(directory, "run.log"))
+    script = _read(os.path.join(directory, "rt_tddft.py"))
+    m = re.search(r"^DIRECTIONS = (\[.*\])", script, re.M)
+    directions = ast.literal_eval(m.group(1)) if m else ["x", "y", "z"]
+    m = re.search(r"^STEPS = (\d+)", script, re.M)
+    steps = int(m.group(1)) if m else None
+    n = len(directions) + 2
+    reached = [int(x) for x in re.findall(r"^\[stage (\d+)/\d+\]", log, re.M)]
+    current = max(reached) if reached else 1
+    finished = "spectra written to uvvis.json" in log
+    failed = "Traceback" in log
+    names = ["Ground state"] + [f"Kick {d}" for d in directions] + ["Spectra"]
+    stages, plot, fraction, eta = [], None, None, ""
+    done_steps = {}
+    for d in directions:
+        path = os.path.join(directory, f"dm-{d}.dat")
+        text = _read(path)
+        done_steps[d] = max(0, sum(1 for line in text.splitlines() if line.strip() and not line.startswith("#")) - 1)
+    for k, name in enumerate(names, 1):
+        state = "done" if k < current or finished else "active" if k == current else "pending"
+        if failed and state == "active":
+            state = "error"
+        detail = ""
+        if k == 1:
+            g = re.search(r"ground state: E = ([-\d.]+)", log)
+            detail = f"E = {g.group(1)} eV" if g else ""
+        if 1 < k < n and steps:
+            d = directions[k - 2]
+            detail = f"{min(done_steps[d], steps)}/{steps} steps"
+        stages.append((name, state, detail))
+    if not finished and 1 < current < n and steps:
+        d = directions[current - 2]
+        fraction = min(0.99, done_steps[d] / steps)
+        path = os.path.join(directory, f"dm-{d}.dat")
+        try:
+            data = np.loadtxt(path, comments="#")
+            if data.ndim == 2 and len(data) > 2:
+                axis = 2 + "xyz".index(d)
+                plot = {"title": f"Dipole moment after the kick along {d}", "x": list(data[:, 0] * 0.0241888),
+                        "y": list(data[:, axis] - data[0, axis]), "ylabel": f"μ{d} − μ{d}(0) (a.u.)",
+                        "target": None, "xlabel": "time (fs)"}
+            # time per step from the modification times of the files: remaining time of the run
+            started = os.path.getmtime(os.path.join(directory, "gs.gpw"))
+            total_done = sum(min(v, steps) for v in done_steps.values())
+            elapsed = os.path.getmtime(path) - started
+            if total_done > 5 and elapsed > 0:
+                left = (len(directions) * steps - total_done) * elapsed / total_done
+                eta = f"{left / 60:.0f} min" if left > 90 else f"{left:.0f} s"
+        except (OSError, ValueError):
+            pass
+    elif current == 1:
+        plot, scf_fraction = _scf_plot(os.path.join(directory, "ground_state.txt"), "Ground state: density change")
+        fraction = scf_fraction
+    files = [os.path.join(directory, f) for f in ("run.log", "ground_state.txt")] + \
+        [os.path.join(directory, f"dm-{d}.dat") for d in directions]
+    return {"stages": stages, "plot": plot, "fraction": fraction, "eta": eta, "finished": finished, "files": files}
+
+
+# ============================================================================================
+# Excited-state relaxation by ΔSCF (GPAW, maximum overlap method)
+# ============================================================================================
+
+EXCITED_STATES = ["S1 (spin-purified ΔSCF)", "T1 (triplet ΔSCF)", "S1 (mixed-spin, no purification)"]
+
+
+def excited_fields():
+    return [
+        Field("state", "choice", EXCITED_STATES[0], choices=EXCITED_STATES, label="Excited state",
+              tooltip="S1: singlet from the mixed-spin and triplet determinants, E(S) = 2 E(mixed) − E(T), also for "
+                      "the forces; T1: lowest triplet (one ΔSCF calculation per step, cheaper)"),
+        Field("hole", "int", 0, label="Electron from HOMO −", minimum=0, maximum=20,
+              tooltip="0: HOMO; 1: HOMO−1 ..."),
+        Field("particle", "int", 0, label="to LUMO +", minimum=0, maximum=20, tooltip="0: LUMO; 1: LUMO+1 ..."),
+        Field("xc", "choice", "PBE", choices=["PBE", "LDA", "RPBE", "PBEsol", "revPBE"], label="Functional"),
+        Field("basis", "choice", "dzp", choices=["dzp", "szp(dzp)", "sz(dzp)"], label="LCAO basis"),
+        Field("h", "float", 0.2, label="Grid spacing (Å)", minimum=0.12, maximum=0.35),
+        Field("vacuum", "float", 5.0, label="Vacuum around the molecule (Å)", minimum=3.0, maximum=15.0),
+        Field("charge", "int", 0, label="Total charge", minimum=-10, maximum=10),
+        Field("relax_ground", "bool", True, label="Relax the ground state first"),
+        Field("fmax", "float", 0.05, label="Force threshold (eV/Å)", minimum=0.005, maximum=1.0),
+        Field("steps", "int", 200, label="Maximum steps per relaxation", minimum=1, maximum=5000),
+    ]
+
+
+EXCITED_SCRIPT = '''"""Excited-state relaxation by ΔSCF (GPAW LCAO, maximum overlap method), generated by pySNOW.
+
+{state}: electron from HOMO-{hole} to LUMO+{particle}; GPAW {xc}, {basis} basis, h = {h:g} Å.
+Absorption (vertical, ground-state geometry), emission (vertical, excited-state geometry), adiabatic energy, Stokes
+shift and reorganization energies -> excited.json.
+"""
+
+import json
+import os
+
+import numpy as np
+from ase.calculators.calculator import Calculator, all_changes
+from ase.io import read
+from ase.optimize import BFGS
+from ase.parallel import parprint, world
+from gpaw import GPAW
+from gpaw.mom import prepare_mom_calculation
+
+STOP_FILE = {stop_file!r}
+TRAJECTORY = 'excited.extxyz'
+STATE = {state!r}
+HOLE, PARTICLE = {hole}, {particle}
+
+
+class StopRequested(Exception):
+    pass
+
+
+def calculator(txt):
+    params = dict(mode='lcao', basis={basis!r}, h={h:g}, xc={xc!r}, charge={charge}, spinpol=True,
+                  symmetry='off', txt=txt)
+    try:        # GPAW >= 25: MOM needs the legacy calculator
+        return GPAW(legacy_gpaw=True, **params)
+    except TypeError:
+        return GPAW(**params)
+
+
+def record(atoms, step, energy, kind, stage):
+    if STOP_FILE and os.path.exists(STOP_FILE):
+        raise StopRequested
+    f = np.abs(atoms.get_forces()).max() if atoms.calc is not None and 'forces' in atoms.calc.results else 0.0
+    lines = [str(len(atoms)), f'Properties=species:S:1:pos:R:3 energy={{energy:.8f}} fmax={{f:.6f}} stage={{stage}} '
+             f'kind={{kind}} step={{step}} pbc="F F F"']
+    lines += [f'{{s}} {{p[0]:.8f}} {{p[1]:.8f}} {{p[2]:.8f}}' for s, p in zip(atoms.get_chemical_symbols(), atoms.positions)]
+    if world.rank == 0:
+        with open(TRAJECTORY, 'a') as out:
+            out.write('\\n'.join(lines) + '\\n')
+
+
+def excited_determinant(atoms, kind, txt):
+    """Atoms copy with a MOM calculator on the excited determinant: 'mixed' (one spin channel) or 'triplet'."""
+    a = atoms.copy()
+    a.calc = calculator(txt)
+    a.get_potential_energy()                       # ground-state orbitals: the reference of MOM
+    f = [a.calc.get_occupation_numbers(spin=s).copy() for s in range(2)]
+    homo = int(np.flatnonzero(f[0] > 0.5).max())
+    i, j = homo - HOLE, homo + 1 + PARTICLE
+    if kind == 'mixed':
+        f[0][i] -= 1
+        f[0][j] += 1
+    else:
+        f[1][i] -= 1
+        f[0][j] += 1
+    prepare_mom_calculation(a.calc, a, f)
+    return a
+
+
+class ExcitedState(Calculator):
+    """Energy and forces of the excited state: T1, mixed, or S1 = 2 mixed − triplet (spin purification)."""
+    implemented_properties = ['energy', 'forces']
+
+    def __init__(self, atoms):
+        super().__init__()
+        kinds = {{'S1 (spin-purified ΔSCF)': ('mixed', 'triplet'), 'T1 (triplet ΔSCF)': ('triplet',),
+                 'S1 (mixed-spin, no purification)': ('mixed',)}}[STATE]
+        self.parts = {{k: excited_determinant(atoms, k, f'excited_{{k}}.txt') for k in kinds}}
+
+    def calculate(self, atoms=None, properties=('energy',), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        values = {{}}
+        for kind, a in self.parts.items():
+            a.positions = self.atoms.positions
+            values[kind] = (a.get_potential_energy(), a.get_forces())
+        if 'triplet' in values and 'mixed' in values:
+            e = 2 * values['mixed'][0] - values['triplet'][0]
+            f = 2 * values['mixed'][1] - values['triplet'][1]
+        else:
+            e, f = next(iter(values.values()))
+        self.results = {{'energy': e, 'forces': f}}
+
+
+def relax(atoms, stage, kind):
+    opt = BFGS(atoms, logfile=f'relax_{{kind}}.log' if world.rank == 0 else None)
+    opt.attach(lambda: record(atoms, opt.nsteps, atoms.get_potential_energy(), kind, stage))
+    opt.run(fmax={fmax:g}, steps={steps})
+
+
+if world.rank == 0 and os.path.exists(TRAJECTORY):
+    os.remove(TRAJECTORY)
+parprint(f'pySNOW run: excited-state relaxation ({{STATE}}, GPAW ΔSCF)', flush=True)
+atoms = read('structure.xyz')
+atoms.pbc = False
+atoms.center(vacuum={vacuum:g})
+results = {{'pysnow_results': 'excited_state', 'state': STATE, 'hole': HOLE, 'particle': PARTICLE, 'xc': {xc!r},
+           'basis': {basis!r}, 'h': {h:g}, 'elements': atoms.get_chemical_symbols()}}
+try:
+    parprint('[stage 1/4] ground state' + (' relaxation' if {relax_ground} else ''), flush=True)
+    atoms.calc = calculator('ground.txt')
+    if {relax_ground}:
+        relax(atoms, 1, 'ground_state')
+    e0 = atoms.get_potential_energy()
+    record(atoms, 0, e0, 'ground_state', 1)
+    g0 = atoms.positions.copy()
+    results.update(e_ground_at_ground=float(e0), ground_positions=g0.tolist())
+    parprint(f'ground state: E = {{e0:.6f}} eV', flush=True)
+    parprint('[stage 2/4] vertical excitation', flush=True)
+    excited = atoms.copy()
+    excited.calc = ExcitedState(excited)
+    ev = excited.get_potential_energy()
+    record(excited, 0, ev, 'excited_state', 2)
+    results['e_excited_at_ground'] = float(ev)
+    parprint(f'vertical excitation: {{ev - e0:.4f}} eV', flush=True)
+    parprint('[stage 3/4] excited-state relaxation', flush=True)
+    relax(excited, 3, 'excited_state')
+    es = excited.get_potential_energy()
+    results.update(e_excited_at_excited=float(es), excited_positions=excited.positions.tolist())
+    parprint(f'relaxed excited state: E = {{es:.6f}} eV', flush=True)
+    parprint('[stage 4/4] ground state at the excited geometry', flush=True)
+    back = excited.copy()
+    back.calc = calculator('ground_at_excited.txt')
+    eb = back.get_potential_energy()
+    record(back, 0, eb, 'ground_state', 4)
+    results['e_ground_at_excited'] = float(eb)
+    absorption, emission, adiabatic = ev - e0, es - eb, es - e0
+    results.update(absorption_eV=float(absorption), emission_eV=float(emission), adiabatic_eV=float(adiabatic),
+                   stokes_shift_eV=float(absorption - emission), reorganization_ground_eV=float(eb - e0),
+                   reorganization_excited_eV=float(ev - es))
+    if world.rank == 0:
+        with open('excited.json', 'w') as out:
+            json.dump(results, out)
+    parprint(f'Absorption {{absorption:.4f}} eV ({{1239.84198 / absorption:.1f}} nm), emission {{emission:.4f}} eV '
+          f'({{1239.84198 / emission:.1f}} nm), adiabatic {{adiabatic:.4f}} eV, Stokes shift {{absorption - emission:.4f}} '
+          'eV', flush=True)
+    parprint(f'Final energy: {{es:.6f}} eV', flush=True)
+except StopRequested:
+    parprint('Stopped on request', flush=True)
+'''
+
+
+def excited_files(frame, settings, stop_file=""):
+    if frame.box is not None and any(frame.pbc):
+        raise ValueError("Excited-state relaxation here is for molecules: remove the periodic boundaries")
+    return {"excited.py": EXCITED_SCRIPT.format(stop_file=stop_file, **settings)}
+
+
+def excited_progress(directory):
+    """Stages of an excited-state relaxation: ground state › vertical excitation › excited relaxation › ground
+    state at the excited geometry, with the forces of the running relaxation."""
+    log = _read(os.path.join(directory, "run.log"))
+    reached = [int(m) for m in re.findall(r"^\[stage (\d)/4\]", log, re.M)]
+    current = max(reached) if reached else 1
+    finished = "Final energy" in log
+    failed = "Traceback" in log
+    names = ["Ground state", "Vertical excitation", "Excited relaxation", "Ground at excited geometry"]
+    details = {}
+    m = re.search(r"vertical excitation: ([-\d.]+) eV", log)
+    if m:
+        details[2] = f"{m.group(1)} eV"
+    m = re.search(r"ground state: E = ([-\d.]+)", log)
+    if m:
+        details[1] = f"E = {m.group(1)} eV"
+    plot, fraction = None, None
+    try:
+        from snow.gui.core.ase_run import iter_steps
+        steps = [(info, st) for info, st, _ in iter_steps(os.path.join(directory, "excited.extxyz"))]
+    except (OSError, ValueError):
+        steps = []
+    stage_steps = [(info, st) for info, st in steps if int(info.get("stage", 0)) == current]
+    if len(stage_steps) >= 2:
+        f = [float(info.get("fmax", 0)) for info, _ in stage_steps]
+        e = [st.energy for _, st in stage_steps]
+        details[current] = f"step {len(stage_steps)}, max force {f[-1]:.3f} eV/Å"
+        plot = {"title": f"{names[current - 1]}: forces", "x": list(range(len(f))),
+                "y": [float(np.log10(max(x, 1e-6))) for x in f], "ylabel": "log10 max force (eV/Å)",
+                "target": None, "xlabel": "step"}
+    stages = []
+    for k, name in enumerate(names, 1):
+        state = "done" if k < current or finished else "active" if k == current else "pending"
+        stages.append((name, "error" if failed and state == "active" else state, details.get(k, "")))
+    return {"stages": stages, "plot": plot, "fraction": fraction, "eta": "", "finished": finished,
+            "files": [os.path.join(directory, n) for n in ("run.log", "excited.extxyz")]}
+
+
+def tddft_files(frame, settings, stop_file=""):
+    """{file: text} of a UV/Vis-ECD run (the structure file is written by the caller)."""
+    if frame.box is not None and any(frame.pbc):
+        raise ValueError("Linear-response TDDFT is for molecules and clusters: remove the periodic boundaries")
+    script = TDDFT_SCRIPT.format(stop_file=stop_file, **settings)
+    return {"uvvis.py": script}
+
+
 __all__ = ["exafs_fields", "exafs_files", "xps_fields", "xps_files", "inequivalent_atoms", "xps_spectrum",
+           "tddft_fields", "tddft_files", "tddft_progress", "TDDFT_STAGES", "xps_progress", "exafs_progress",
+           "rt_tddft_fields", "rt_tddft_files", "rt_tddft_progress", "excited_fields", "excited_files",
+           "excited_progress", "EXCITED_STATES",
            "CORE_LEVELS"]

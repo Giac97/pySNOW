@@ -193,7 +193,6 @@ class AseCalcDialog(InputDialog):
 
     def run_live(self):
         from snow.gui.core.runners import STOP_FILE
-        t = theme.current()
         try:
             files = self.task_files(STOP_FILE)
             exe = self.exec_page.validated()
@@ -203,7 +202,7 @@ class AseCalcDialog(InputDialog):
                    "MKL_NUM_THREADS": str(self.exec_page.threads.value()), "TF_CPP_MIN_LOG_LEVEL": "2"}
         except Exception as err:
             self.error.setText(f"⚠ {err}")
-            self.error.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.error, "danger")
             return
         directory = self.exec_page.run_directory(self, self.directory, self.run_label())
         if directory is None:
@@ -235,7 +234,7 @@ class AseCalcDialog(InputDialog):
 def _show_results_after(name):
     """post hook of a run: show the results file `name` of the run directory, if it was written."""
     def post(window, run=None):
-        path = os.path.join(window.live_run.directory, name)
+        path = os.path.join(window.live_run.directory, name)      # the run folder (MainWindow.start_live_run)
         if os.path.exists(path):
             window.show_results(path)
     return post
@@ -576,7 +575,6 @@ class AdsorptionDialog(AseCalcDialog):
         self.changed()
 
     def find_sites(self):
-        t = theme.current()
         try:
             substrate = self.built()
             kinds = [k for k, b in self.kind_boxes.items() if b.isChecked()]
@@ -595,11 +593,11 @@ class AdsorptionDialog(AseCalcDialog):
                                     ", ".join(f"{v} {k}" for k, v in counts.items()) +
                                     (f" ({skipped} site(s) skipped: the molecule overlaps other atoms)" if skipped
                                      else ""))
-            self.sites_info.setStyleSheet(f"color: {t.muted};")
+            theme.set_status(self.sites_info, "muted")
         except Exception as err:
             self._sites = []
             self.sites_info.setText(f"⚠ {err}")
-            self.sites_info.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.sites_info, "danger")
         return self._sites
 
     def trajectory(self):

@@ -244,7 +244,8 @@ File → Open, drag & drop, the project panel and run `post` hooks.
 
 | What | Where |
 |---|---|
-| Colors (dark/light) | `theme.py`: `Theme` tokens in `DARK`/`LIGHT`; `style_sheet(t)` (Qt style sheet); `style_axes` (matplotlib) |
+| Colors (dark/light) | `theme.py`: `Theme` tokens in `PRESETS`; `legible(t)` (text roles raised to 4.5:1 contrast), `accent_fill`/`accent_fg`; `style_sheet(t)` (Qt style sheet); `style_axes` (matplotlib) |
+| Status text (errors, warnings…) | `theme.set_status(label, "danger" \| "warning" \| "success" \| "muted" \| "accent")`; `""` resets |
 | Category colors of modifiers | `theme.CATEGORY_COLORS` |
 | Icons | `icons._PATHS`: 24×24 SVG path strings (`"fill:..."` for filled shapes); use `icons.icon(name)` |
 | Docks (left/bottom panels) | `MainWindow.__init__` (`self.docks` dict). **Bump `LAYOUT_VERSION`** when docks are added or renamed, or saved layouts restore them wrongly |
@@ -283,7 +284,9 @@ File → Open, drag & drop, the project panel and run `post` hooks.
 3. **Background tasks outliving their dialog.** Emitting a signal of a deleted object raises `RuntimeError`;
    `input_widgets.Task` ignores it. Do the same in new workers.
 4. **Global restyling.** `app.setStyleSheet`/`setStyle`/`setPalette` re-polish every widget of the application;
-   `theme.apply` does it only when the theme changes. Do not call them elsewhere.
+   `theme.apply` does it only when the theme changes. Do not call them elsewhere. To color a message by meaning,
+   use `theme.set_status(widget, kind)`, not `widget.setStyleSheet(f"color: {t.danger}")`: an inline color stays
+   on the old theme after a theme change. Use `t.warning`, not a hex amber, which can be unreadable on light themes.
 5. **Hidden VTK widgets** never create their render window. The start page is stacked *over* the viewer instead of
    hiding it.
 6. **Worker processes** (`ProcessPoolExecutor`, spawn) import the main module: keep the

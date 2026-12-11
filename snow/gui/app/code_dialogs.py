@@ -45,7 +45,7 @@ class _Worker:
 
     def run(self, func, done, busy_text):
         self.message.setText(busy_text)
-        self.message.setStyleSheet(f"color: {theme.current().muted};")
+        theme.set_status(self.message, "muted")
         for b in self.buttons:
             b.setEnabled(False)
         task = Task(func)
@@ -61,12 +61,11 @@ class _Worker:
     def _failed(self, message):
         self._idle()
         self.message.setText(f"⚠ {message}. Check the network connection, or download the files manually.")
-        self.message.setStyleSheet(f"color: {theme.current().danger};")
+        theme.set_status(self.message, "danger")
 
     def say(self, text, kind="muted"):
-        t = theme.current()
         self.message.setText(text)
-        self.message.setStyleSheet(f"color: {getattr(t, kind)};")
+        theme.set_status(self.message, kind)
 
 
 def _dir_row(line_edit, owner, title):
@@ -402,7 +401,6 @@ class SiestaDialog(InputDialog):
     def run_live(self):
         from snow.gui.core.runners import LiveOutput, with_mpi
         from snow.gui.core.siesta_output import read_siesta_output
-        t = theme.current()
         if not self.fetch_missing(self.species_page, self.species_page.missing_elements(), "pseudopotentials"):
             return
         try:
@@ -415,7 +413,7 @@ class SiestaDialog(InputDialog):
             argv, env = with_mpi(exe, [exe.path], self.exec_page.ranks.value(), self.exec_page.threads.value())
         except Exception as err:
             self.error.setText(f"⚠ {err}")
-            self.error.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.error, "danger")
             return
         directory = self.exec_page.run_directory(self, self.directory, self.run_label())
         if directory is None:
@@ -452,21 +450,24 @@ class SiestaDialog(InputDialog):
 # ==============================================================================================
 
 class LammpsPotentialPage(QWidget):
-    def __init__(self, elements, state, on_change):
+    INTRO = ("Pair style and its potential file (local, or downloaded from the potentials folder of the LAMMPS "
+             "repository) or parameters.")
+
+    def __init__(self, elements, state, on_change, exclude=(), intro=""):
         super().__init__()
-        self.elements = elements
+        self.elements = list(elements)
         self.on_change = on_change
-        page, layout = page_frame("Interatomic potential",
-                                  "Pair style and its potential file (local, or downloaded from the potentials folder "
-                                  "of the LAMMPS repository) or parameters. Types follow the order: "
-                                  + ", ".join(f"{k} = {el}" for k, el in enumerate(elements, 1)) + ".")
+        self.intro = intro or self.INTRO
+        page, layout = page_frame("Interatomic potential", self._description())
+        self.description = layout.itemAt(1).widget()
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(page)
         form = QFormLayout()
         self.style = QComboBox()
         for name, ps in potentials.PAIR_STYLES.items():
-            self.style.addItem(f"{name} — {ps.description}", name)
+            if name not in exclude:
+                self.style.addItem(f"{name} — {ps.description}", name)
         index = self.style.findData(state.get("style", "eam/alloy"))
         self.style.setCurrentIndex(max(index, 0))
         form.addRow("Pair style", self.style)
@@ -591,6 +592,31 @@ class LammpsPotentialPage(QWidget):
         browse.clicked.connect(self._choose_file)
         self.list.itemClicked.connect(self._pick)
         self._style_changed()
+
+    def _description(self):
+        return (self.intro + " Types follow the order: "
+                + ", ".join(f"{k} = {el}" for k, el in enumerate(self.elements, 1)) + ".")
+
+    def set_elements(self, elements):
+        """Change the elements (e.g. a different gas species): tables, file checks and the search follow."""
+        elements = list(elements)
+        if elements == self.elements:
+            return
+        lj = self.potential().lj
+        smatb = {f"{a}-{b}": asdict(p) for (a, b), p in self._smatb_pairs().items()}
+        self.elements = elements
+        self.description.setText(self._description())
+        self.lj_table.blockSignals(True)
+        self.lj_table.setRowCount(len(elements))
+        for r, el in enumerate(elements):
+            eps, sigma = lj.get(el, (0.01, 3.0))
+            self.lj_table.setItem(r, 0, _readonly(el))
+            self.lj_table.setItem(r, 1, QTableWidgetItem(f"{eps:g}"))
+            self.lj_table.setItem(r, 2, QTableWidgetItem(f"{sigma:g}"))
+        self.lj_table.blockSignals(False)
+        self._fill_smatb(smatb)
+        self.list.clear()
+        self._file_changed()
 
     def style_name(self):
         return self.style.currentData()
@@ -745,7 +771,10 @@ class LammpsPotentialPage(QWidget):
                 return local[0].path
             found = potentials.online_potentials(style, elements)
             if not found:
-                raise RuntimeError(f"no {style} potential for {', '.join(elements)} in the LAMMPS repository")
+                others = [name for name, ps in potentials.PAIR_STYLES.items() if name != style and not ps.parameters
+                          and potentials.online_potentials(name, elements)]
+                raise RuntimeError(f"no {style} potential for {', '.join(elements)} in the LAMMPS repository"
+                                   + (f" (available as: {', '.join(others)})" if others else ""))
             return potentials.download_potential(found[0], directory).path
 
         def finished(path):
@@ -791,6 +820,16 @@ def _lammps_style_problem(style, exe):
     if styles and needed not in styles:
         return f"pair_style {needed} is not available in this executable"
     return ""
+
+
+def _green_kubo_post(directory):
+    """post hook of a Green-Kubo run: analyse the heat flux files and show the thermal conductivity."""
+    def post(window, run=None):
+        from snow.gui.core.thermal_tasks import analyse_run_folder
+        from snow.descriptors.green_kubo import find_run_files
+        if find_run_files(directory)[1]:
+            window.show_results(analyse_run_folder(directory))
+    return post
 
 
 class LammpsDialog(InputDialog):
@@ -854,7 +893,6 @@ class LammpsDialog(InputDialog):
         """Write the inputs (with a clean stop) in the run directory and ask the main window to start LAMMPS."""
         from PySide6.QtWidgets import QMessageBox
         from snow.gui.core import lammps_run
-        t = theme.current()
         if not self.fetch_missing(self.pot_page, [self.pot_page.style_name()] if self.pot_page.needs_file() else [],
                                   "interatomic potential"):
             return
@@ -865,7 +903,7 @@ class LammpsDialog(InputDialog):
                                            self.exec_page.threads.value())
         except Exception as err:
             self.error.setText(f"⚠ {err}")
-            self.error.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.error, "danger")
             return
         run = self.run_page.values()
         if run["task"] != "single point" and run["dump"] <= 0:
@@ -879,8 +917,10 @@ class LammpsDialog(InputDialog):
         self.write_files(directory, files)
         self.save_state()
         from snow.gui.core.lammps_run import LiveLammpsRun
-        self.run_request = {"directory": directory, "argv": argv, "env": env,
-                            "run": LiveLammpsRun(directory, "trajectory.lammpstrj"), "code": "LAMMPS"}
+        live = LiveLammpsRun(directory, "trajectory.lammpstrj")
+        if run["task"] == lammps_input.GREEN_KUBO:
+            live.post = _green_kubo_post(directory)
+        self.run_request = {"directory": directory, "argv": argv, "env": env, "run": live, "code": "LAMMPS"}
         self.accept()
 
     def generate(self):
@@ -890,7 +930,12 @@ class LammpsDialog(InputDialog):
         files = {"in.lammps": lammps_input.input_script(self.frame, values, pot, structure, self.stages_page.stages),
                  values["Run"]["data_file"]: lammps_input.data_file(self.frame, structure)}
         files.update(lammps_input.generated_potential(pot, self.frame))
+        if values["Run"]["task"] == lammps_input.GREEN_KUBO:
+            files[lammps_input.GK_INFO] = lammps_input.green_kubo_info(self.frame, values, structure)
         return files
+
+    def run_task(self):
+        return "green_kubo" if self.run_page.values()["task"] == lammps_input.GREEN_KUBO else ""
 
     def extra_files(self):
         pot = self.pot_page.potential()
@@ -1098,7 +1143,6 @@ class GpawDialog(InputDialog):
     def run_live(self):
         from snow.gui.core.gpaw_output import read_gpaw_output
         from snow.gui.core.runners import STOP_FILE, LiveOutput, with_mpi
-        t = theme.current()
         try:
             values = self.values()
             structure = self.structure_page.options()
@@ -1110,10 +1154,10 @@ class GpawDialog(InputDialog):
                      values["Task"]["structure_file"]: gpaw_input.structure_xyz(self.frame, structure, moments)}
             exe = self.exec_page.validated()
             argv, env = with_mpi(exe, [exe.path, "-u", values["Task"]["script_file"]], self.exec_page.ranks.value(),
-                                 self.exec_page.threads.value())
+                                 self.exec_page.threads.value(), gpaw=True)
         except Exception as err:
             self.error.setText(f"⚠ {err}")
-            self.error.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.error, "danger")
             return
         directory = self.exec_page.run_directory(self, self.directory, self.run_label())
         if directory is None:
@@ -1123,6 +1167,10 @@ class GpawDialog(InputDialog):
         txt = values["Calculator"]["txt"] or "gpaw.txt"
         self.run_request = {"directory": directory, "argv": argv, "env": env, "code": "GPAW",
                             "run": LiveOutput(os.path.join(directory, txt), read_gpaw_output, "GPAW", "gpaw-out")}
+        task = values["Task"]
+        kind = task.get("task", "")
+        self.run_request["run"].expected_steps = (1 if kind == "single point" else task.get("max_steps")
+                                                  if kind.startswith("relax") else task.get("md_steps"))
         self.accept()
 
     def warnings(self):

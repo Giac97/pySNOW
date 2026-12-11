@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 
 STOP_FILE = "STOP_SNOW"
@@ -51,7 +52,7 @@ NAMES = {"pw.x": ("pw.x",), "siesta": ("siesta",), "python": ("python3", "python
 
 # Python packages reported for interpreters (simulation engines usable from ASE scripts)
 PYTHON_PACKAGES = ("ase", "gpaw", "mace", "fairchem", "tensorpotential", "tblite", "larch", "torch", "matgl", "sevenn",
-                   "chgnet", "orb_models", "lammps")
+                   "chgnet", "orb_models", "lammps", "pymbar")
 
 
 @dataclass
@@ -173,7 +174,15 @@ def find_executables(code, extra=(), require=()) -> list:
     def newest(e):      # most recent version of the required packages first (old ones may lack features)
         return tuple(-x for r in require for x in _version_tuple(e.packages.get(r, "")))
 
-    return sorted(found, key=lambda e: (not e.ok, not all(r in e.packages for r in require), newest(e)))
+    return sorted(found, key=lambda e: (not e.ok, not all(r in e.packages for r in require), not in_own_env(e.path),
+                                        newest(e)))
+
+
+def in_own_env(path):
+    """Whether an executable belongs to pySNOW's own environment (programs installed from Tools)."""
+    from snow.gui.core.components import env_prefix
+    prefix = os.path.realpath(env_prefix())
+    return os.path.realpath(path).startswith(prefix + os.sep) or os.path.abspath(path).startswith(prefix + os.sep)
 
 
 def _version_tuple(text, length=3):
@@ -188,8 +197,9 @@ def find_mpirun(executable_path):
     return shutil.which("mpirun") or shutil.which("mpiexec")
 
 
-def with_mpi(executable: Executable, argv, ranks=1, threads=1):
-    """(argv, environment) with mpirun for several MPI processes and OMP_NUM_THREADS."""
+def with_mpi(executable: Executable, argv, ranks=1, threads=1, gpaw=False):
+    """(argv, environment) with mpirun for several MPI processes and OMP_NUM_THREADS. `gpaw`: argv runs a GPAW
+    Python script."""
     env = {"OMP_NUM_THREADS": str(max(1, int(threads)))}
     if ranks > 1:
         if not executable.mpi:
@@ -197,8 +207,132 @@ def with_mpi(executable: Executable, argv, ranks=1, threads=1):
         mpirun = find_mpirun(executable.path)
         if not mpirun:
             raise ValueError("mpirun not found: use 1 process")
-        argv = [mpirun, "-np", str(int(ranks))] + list(argv)
+        argv = list(argv)
+        if gpaw and argv[0] == executable.path:
+            # GPAW >= 25 runs in parallel only through `gpaw python` (it refuses a plain python under mpirun)
+            argv = [executable.path, "-u", "-m", "gpaw", "python"] + [a for a in argv[1:] if a != "-u"]
+        argv = [mpirun, "-np", str(int(ranks))] + argv
     return list(argv), env
+
+
+def _process_table():
+    """({parent pid: [child pids]}, {pid: CPU seconds (user + system)}) of all the processes, from /proc (Linux);
+    two empty dicts elsewhere."""
+    children, times = {}, {}
+    if not os.path.isdir("/proc"):
+        return children, times
+    tick = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()      # the name (in parentheses) may contain spaces
+        except (OSError, IndexError):
+            continue
+        p, ppid = int(entry), int(fields[1])
+        children.setdefault(ppid, []).append(p)
+        times[p] = (int(fields[11]) + int(fields[12])) / tick         # utime + stime
+    return children, times
+
+
+def descendants(pid):
+    """Process ids of all the descendants of a process (Linux /proc, otherwise pgrep -P)."""
+    children = _process_table()[0]
+    out, todo = [], [pid]
+    while todo:
+        current = todo.pop()
+        if children:
+            kids = children.get(current, [])
+        else:
+            try:
+                result = subprocess.run(["pgrep", "-P", str(current)], capture_output=True, text=True, timeout=5)
+                kids = [int(x) for x in result.stdout.split()]
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                kids = []
+        out += kids
+        todo += kids
+    return out
+
+
+def tree_cpu_seconds(pid):
+    """(CPU seconds, number of processes) used by a process and all its descendants (MPI ranks included), from
+    /proc (Linux); None elsewhere or if the process is gone."""
+    children, times = _process_table()
+    if pid not in times:
+        return None
+    total, count, todo = 0.0, 0, [pid]
+    while todo:
+        p = todo.pop()
+        total += times.get(p, 0.0)
+        count += 1
+        todo += children.get(p, [])
+    return total, count
+
+
+SINGLE_POINT = ("scf", "nscf", "bands", "single point", "single-point", "energy")
+
+
+def run_progress(run):
+    """Live state of any followed run from its parsed output (RunOutput): stages Start › Running › Done, the
+    current SCF (or the energy along the steps) for the plot, and the files that show it is alive. Same format as
+    snow.gui.core.spectro_tasks.tddft_progress; runs with a known number of steps (run.expected_steps) get a
+    progress fraction."""
+    import numpy as np
+    out = run.output
+    steps = out.steps
+    files = [f for f in (getattr(run, "path", None), getattr(run, "dump_path", None), getattr(run, "log_path", None))
+             if f] + list(out.extra_files)
+    started = bool(steps or out.pending_scf) or any(os.path.isfile(f) and os.path.getsize(f) > 0 for f in files)
+    finished = out.status == "done"
+    failed = out.status == "error"
+    expected = getattr(run, "expected_steps", None)
+    single = (out.calculation or "").lower() in SINGLE_POINT or expected == 1
+    main = "SCF" if single else ("MD steps" if any(s.temperature is not None for s in steps) else "Steps")
+    detail = []
+    if not single or len(steps) > 1:
+        detail.append(f"{len(steps)}" + (f"/{expected}" if expected else "") + " step(s)")
+    timestep = getattr(run, "last_timestep", None)
+    if timestep is not None:
+        detail.append(f"timestep {timestep}")
+    if steps:
+        last = steps[-1]
+        if last.energy is not None:
+            detail.append(f"E = {last.energy:.5f} eV")
+        if last.max_force() is not None:
+            detail.append(f"max F = {last.max_force():.3f} eV/Å")
+        if last.temperature is not None:
+            detail.append(f"T = {last.temperature:.0f} K")
+    if out.pending_scf:
+        detail.append(f"SCF iteration {len(out.pending_scf)}, accuracy {out.pending_scf[-1][1]:.1e}")
+    if finished:
+        start, running = "done", "done"
+    elif failed:
+        start, running = ("done", "error") if started else ("error", "pending")
+    else:
+        start, running = ("done", "active") if started else ("active", "pending")
+    stages = [("Start", start, "" if started else "waiting for the first output"),
+              (main, running, ", ".join(detail)),
+              ("Done", "done" if finished else "pending", "")]
+    plot = None
+    pending = [a for _, a in out.pending_scf if a and a > 0]
+    if len(pending) >= 2:
+        plot = {"title": f"SCF of step {len(steps)}" + (f": {out.scf_label}" if out.scf_label else ""),
+                "x": list(range(1, len(pending) + 1)), "y": [float(v) for v in np.log10(pending)],
+                "ylabel": "log10 accuracy", "target": None}
+    else:
+        energies = [s.energy for s in steps if s.energy is not None]
+        if len(energies) >= 2:
+            plot = {"title": "Energy along the run", "x": list(range(len(energies))),
+                    "y": [e - energies[0] for e in energies], "ylabel": "E − E₀ (eV)", "target": None}
+    if finished:
+        fraction = 1.0
+    elif expected and expected > 1:
+        fraction = min(0.99, len(steps) / expected)
+    else:
+        fraction = None             # a single SCF: busy indicator (its convergence is in the plot)
+    return {"stages": stages, "plot": plot, "fraction": fraction, "eta": "", "finished": finished,
+            "files": files}
 
 
 class LiveOutput:
@@ -207,10 +341,13 @@ class LiveOutput:
     The interface (update, finish, output, path, last_timestep, last_thermo) is the one of LiveLammpsRun.
     """
 
-    def __init__(self, path, reader, code, fmt, replaces_steps=False, post=None):
+    def __init__(self, path, reader, code, fmt, replaces_steps=False, post=None, progress=None):
         """replaces_steps: the file is rewritten with the same frames updated (e.g. a NEB band), so every re-read
-        counts as new data; post(window): called by the GUI when the run has finished (e.g. to show results)."""
+        counts as new data; post(window): called by the GUI when the run has finished (e.g. to show results);
+        progress(directory): stages and convergence of a multi-stage run while it runs (shown by the live panel,
+        see snow.gui.core.spectro_tasks.tddft_progress)."""
         self.path = path
+        self.progress = progress
         self.replaces_steps = replaces_steps
         self.post = post
         self.fmt = fmt              # RunOutputSource format of the file
@@ -218,20 +355,69 @@ class LiveOutput:
         self.reader = reader
         self.code = code
         self._stamp = None
+        self._next_read = 0.0       # large outputs are re-read less often (the GUI stays responsive)
         from snow.gui.core.run_output import RunOutput
         self.output = RunOutput(steps=[], code=code, status="running")
+        if fmt == "qe-out":
+            # Quantum ESPRESSO runs (single pw.x runs and workflows): incremental live monitor with the
+            # convergence plots of every step, estimates of the remaining time and warnings
+            from snow.gui.core.qe_live import QEMonitor
+            self.monitor = QEMonitor(self.directory, path, fallback=progress)
+            self.progress = self.monitor.progress
 
-    def update(self):
+    SLOW_READ = 0.25        # s: outputs that take longer to read are re-read in a background thread
+
+    def update(self, force=False):
+        """Re-read the output if it changed; number of new steps. Large outputs (slow to read) are read in a
+        background thread and at most every few seconds, so that the GUI stays responsive (force: read now)."""
+        new = self._collect()
         if not os.path.isfile(self.path):
-            return 0
+            return new
         stat = os.stat(self.path)
         stamp = (stat.st_size, stat.st_mtime_ns)
         if stamp == self._stamp:
-            return 0
+            return new
+        worker = getattr(self, "_worker", None)
+        if worker is not None and worker.is_alive():
+            if not force:
+                return new
+            worker.join()
+            new += self._collect()
+            if stamp == self._stamp:
+                return new
+        now = time.monotonic()
+        if not force and now < self._next_read:
+            return new
+        if (getattr(self, "_slow", False) or stat.st_size > 8 << 20) and not force:
+            import threading
+            self._worker = threading.Thread(target=self._read_into, args=(stamp, now), daemon=True)
+            self._worker.start()
+            return new
+        output = self._read_into(stamp, now, keep=False)
+        if output is None:
+            return new          # read again at the next change (the file may be in the middle of a write)
+        return new + self._apply(output, stamp)
+
+    def _read_into(self, stamp, started, keep=True):
         try:
             output = self.reader(self.path)
         except Exception:
-            return 0          # read again at the next change (the file may be in the middle of a write)
+            output = None
+        spent = time.monotonic() - started
+        self._slow = spent > self.SLOW_READ
+        self._next_read = started + 4 * spent if spent > 0.05 else 0.0     # at most ~20 % of the time re-reading
+        if keep and output is not None:
+            self._result = (output, stamp)              # applied by the GUI thread (_collect)
+        return output
+
+    def _collect(self):
+        result = getattr(self, "_result", None)
+        if result is None:
+            return 0
+        self._result = None
+        return self._apply(*result)
+
+    def _apply(self, output, stamp):
         self._stamp = stamp
         before = len(self.output.steps)
         self.output.__dict__.update(output.__dict__)     # keep the same object (shared with the source)
@@ -240,7 +426,7 @@ class LiveOutput:
 
     def finish(self, exit_code):
         self._stamp = None
-        self.update()
+        self.update(force=True)
         if exit_code != 0 and self.output.status != "error":
             self.output.status = "error"
             self.output.error = self.output.error or f"{self.code} exited with code {exit_code}"

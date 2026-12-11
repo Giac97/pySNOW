@@ -1,5 +1,6 @@
-"""Methods & citations report of a run: methods paragraph with numbered references, BibTeX, and an HTML or PDF report
-with the figures and tables of its results panel (snow.gui.core.citations writes the text)."""
+"""Reports: Methods & citations of a run (methods paragraph with numbered references, BibTeX, HTML or PDF report
+with the figures and tables of its results panel; snow.gui.core.citations writes the text), and the report of the whole
+analysis session (`pipeline_report_dialog`, snow.gui.core.pipeline_report)."""
 
 import base64
 import html
@@ -41,6 +42,24 @@ def panel_tables(panel):
             rows.append([table.item(r, c).text() if table.item(r, c) else "" for c in range(table.columnCount())])
         if rows:
             out.append((headers, rows))
+    return out
+
+
+def inspector_panels(window):
+    """[(tab title, results path or None, [PNG bytes], [(headers, rows)])] of the results panels of the data inspector
+    (not its fixed tabs) that show figures or tables (snow.gui.core.pipeline_report.panel_blocks)."""
+    ins = getattr(window, "inspector", None)
+    if ins is None:
+        return []
+    fixed = getattr(window, "_fixed_inspector_tabs", set())
+    from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+    out = []
+    for i in range(ins.count()):
+        title, widget = ins.tabText(i), ins.widget(i)
+        if title in fixed or widget is None:
+            continue
+        if widget.findChildren(FigureCanvasQTAgg) or widget.findChildren(QTableWidget):
+            out.append((title, getattr(widget, "path", None), panel_figures(widget), panel_tables(widget)))
     return out
 
 
@@ -220,3 +239,204 @@ class ReportDialog(QDialog):
             write_pdf(path, *self._content(), panel_figures_=self._figures())
             self.status.setText(f"Saved {path}")
         return path
+
+
+# ---------------------------------------------------------------------------------------------
+# Report of the whole analysis session (snow.gui.core.pipeline_report)
+# ---------------------------------------------------------------------------------------------
+
+def _parse_frames(text, n_frames, current):
+    """'current', '0, 10, -1' or 'a:b:step' (Python-like, -1 = last) → sorted frame indices."""
+    out = []
+    for part in text.replace(";", ",").split(","):
+        part = part.strip().lower()
+        if not part:
+            continue
+        if part in ("current", "c", "."):
+            out.append(current)
+        elif ":" in part:
+            bits = [int(b) if b.strip() else None for b in part.split(":")]
+            out += list(range(n_frames))[slice(*bits)]
+        else:
+            i = int(part)
+            out.append(i + n_frames if i < 0 else i)
+    return sorted({min(max(0, i), max(0, n_frames - 1)) for i in out})
+
+
+class PipelineReportDialog(QDialog):
+    """Options of the session report (sections, title, author, snapshot frames) and HTML / PDF export."""
+
+    def __init__(self, window, parent=None):
+        from PySide6.QtWidgets import QFormLayout, QGridLayout, QLineEdit, QSpinBox
+        from snow.gui.core import pipeline_report as R
+        super().__init__(parent or window)
+        self.window = window
+        self.setWindowTitle("Analysis report")
+        self.resize(760, 680)
+        layout = QVBoxLayout(self)
+        info = QLabel("A report of the session: data, pipeline with parameters, outputs of every modifier with "
+                      "plots, time series, viewport snapshots, the results panels open in the data inspector and "
+                      "the references. Export it as HTML (one self-contained file) or PDF.")
+        info.setWordWrap(True)
+        info.setProperty("muted", True)
+        layout.addWidget(info)
+        form = QFormLayout()
+        source = window.pipeline.source
+        base = os.path.splitext(os.path.basename(getattr(source, "path", "") or "session"))[0]
+        self.title_edit = QLineEdit(f"Analysis of {base}")
+        form.addRow("Title", self.title_edit)
+        self.author = QLineEdit(window.settings_store.value("report/author", "") if hasattr(window, "settings_store")
+                                else "")
+        form.addRow("Author", self.author)
+        self.frames = QLineEdit("current")
+        self.frames.setToolTip("Frames to snapshot: 'current', a list '0, 10, -1' or a range 'start:stop:step' "
+                               "(-1 = last frame)")
+        form.addRow("Snapshot frames", self.frames)
+        size = QHBoxLayout()
+        self.snap_w, self.snap_h = QSpinBox(), QSpinBox()
+        w, h = window.viewport.plotter.window_size
+        for spin, value in ((self.snap_w, 1200), (self.snap_h, int(round(1200 * h / max(w, 1))))):
+            spin.setRange(100, 8000)
+            spin.setValue(value)
+            size.addWidget(spin)
+        size.addStretch(1)
+        form.addRow("Snapshot size (px)", size)
+        self.rows = QSpinBox()
+        self.rows.setRange(5, 100000)
+        self.rows.setValue(40)
+        self.rows.setToolTip("Rows of the data tables written in the report (evenly sampled when longer)")
+        form.addRow("Table rows (max)", self.rows)
+        self.every = QSpinBox()
+        self.every.setRange(0, 100000)
+        self.every.setSpecialValueText("no")
+        n = window.pipeline.n_frames
+        self.every.setValue(max(1, n // 100) if n > 1 else 0)
+        self.every.setToolTip("If the time series were not computed in the data inspector, compute them for the "
+                              "report on every n-th frame")
+        form.addRow("Compute time series every n-th frame", self.every)
+        layout.addLayout(form)
+        layout.addWidget(QLabel("Sections"))
+        grid = QGridLayout()
+        self.sections = {}
+        for k, (key, label) in enumerate(R.SECTIONS):
+            box = QCheckBox(label)
+            box.setChecked(True)
+            self.sections[key] = box
+            grid.addWidget(box, k // 2, k % 2)
+        layout.addLayout(grid)
+        layout.addWidget(QLabel("Methods paragraph (generated; edit it freely)"))
+        modifiers = window.pipeline.snapshot()
+        text, self.method_keys = citations.methods_text(R.methods_items(window.pipeline, modifiers))
+        self.methods = QPlainTextEdit(text)
+        layout.addWidget(self.methods, 1)
+        row = QHBoxLayout()
+        for text_, icon, slot in (("Export HTML…", "file", self.export_html), ("Export PDF…", "file", self.export_pdf),
+                                  ("Save BibTeX…", "save", self.save_bib)):
+            b = QPushButton(icons.icon(icon), text_)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        self.open_after = QCheckBox("Open after export")
+        self.open_after.setChecked(True)
+        row.addWidget(self.open_after)
+        row.addStretch(1)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        row.addWidget(close)
+        layout.addLayout(row)
+        self.status = QLabel()
+        self.status.setProperty("muted", True)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self._keys = list(self.method_keys)
+
+    def options(self):
+        from snow.gui.core import pipeline_report as R
+        w = self.window
+        frames = _parse_frames(self.frames.text(), w.pipeline.n_frames, int(getattr(w, "current_frame_index", 0)))
+        return R.ReportOptions(title=self.title_edit.text().strip() or "Analysis report",
+                               author=self.author.text().strip(),
+                               sections={k for k, box in self.sections.items() if box.isChecked()},
+                               snapshot_frames=frames, snapshot_size=(self.snap_w.value(), self.snap_h.value()),
+                               max_table_rows=self.rows.value(), series_every=self.every.value(),
+                               methods=self.methods.toPlainText().strip())
+
+    def blocks(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QProgressDialog
+        from snow.gui.core import pipeline_report as R
+        options = self.options()
+        if hasattr(self.window, "settings_store"):
+            self.window.settings_store.setValue("report/author", options.author)
+        progress = QProgressDialog("Preparing the report…", None, 0, 0, self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(200)
+
+        def step(text):
+            progress.setLabelText(text + "…")
+            QApplication.processEvents()
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            panels = ()
+            if "panels" in options.sections:
+                step("Collecting the results panels")
+                panels = inspector_panels(self.window)
+            blocks, self._keys = R.collect_blocks(self.window, options, step, panels)
+        finally:
+            QApplication.restoreOverrideCursor()
+            progress.close()
+        return options.title, blocks
+
+    def _ask(self, caption, name, filt):
+        base = self.window._last_dir() if hasattr(self.window, "_last_dir") else os.getcwd()
+        path, _ = QFileDialog.getSaveFileName(self, caption, os.path.join(base, name), filt)
+        return path
+
+    def _done(self, path):
+        self.status.setText(f"Saved {path}")
+        if self.open_after.isChecked() and not os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    def export_html(self, path=None):
+        from snow.gui.core import pipeline_report as R
+        path = path or self._ask("Export HTML report", "analysis_report.html", "HTML (*.html)")
+        if path:
+            title, blocks = self.blocks()
+            R.write_report_html(path, title, blocks)
+            self._done(path)
+        return path
+
+    def export_pdf(self, path=None):
+        from snow.gui.core import pipeline_report as R
+        path = path or self._ask("Export PDF report", "analysis_report.pdf", "PDF (*.pdf)")
+        if path:
+            title, blocks = self.blocks()
+            R.write_report_pdf(path, title, blocks)
+            self._done(path)
+        return path
+
+    def save_bib(self, path=None):
+        from snow.gui.core import pipeline_report as R
+        path = path or self._ask("Save BibTeX", "references.bib", "BibTeX (*.bib)")
+        if path:
+            keys = list(self._keys)
+            for k in R.modifier_citations(self.window.pipeline.modifiers):
+                if k not in keys:
+                    keys.append(k)
+            with open(path, "w") as f:
+                f.write(citations.bibtex(keys))
+            self.status.setText(f"Saved {path}")
+        return path
+
+
+def pipeline_report_dialog(window):
+    """Entry point for the main window menu: report of the current analysis session."""
+    from PySide6.QtWidgets import QMessageBox
+    if window.pipeline.source is None:
+        QMessageBox.information(window, "Analysis report", "Load a structure or trajectory first.")
+        return None
+    dialog = PipelineReportDialog(window)
+    dialog.exec()
+    return dialog

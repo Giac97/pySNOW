@@ -251,7 +251,7 @@ class IcosahedronDialog(QDialog):
             shells = self.shells()
         except ValueError as err:
             self.messages.setText(f"⚠ {err}")
-            self.messages.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.messages, "danger")
             self.build_button.setEnabled(False)
             return
         total = 0
@@ -286,7 +286,7 @@ class IcosahedronDialog(QDialog):
         errors = [m for lvl, m in issues if lvl == "error"]
         warnings = [m for lvl, m in issues if lvl == "warning"]
         self.messages.setText("\n".join([f"⚠ {m}" for m in errors] + [f"• {m}" for m in warnings]))
-        self.messages.setStyleSheet(f"color: {t.danger};" if errors else "color: #e0a030;" if warnings else "")
+        theme.set_status(self.messages, "danger" if errors else "warning" if warnings else "")
         self.build_button.setEnabled(not errors and bool(shells))
         if errors or not shells:
             self.preview.show(np.zeros((0, 3)), [], [])
@@ -401,7 +401,7 @@ class ASEBuildDialog(QDialog):
             self.frame = None
             self.build_button.setEnabled(False)
             self.message.setText("Press Generate to build the molecule.")
-            self.message.setStyleSheet(f"color: {theme.current().muted};")
+            theme.set_status(self.message, "muted")
             return
         name = self.choice.currentText()
         try:
@@ -418,7 +418,7 @@ class ASEBuildDialog(QDialog):
             self._failed(str(err))
             return
         self.message.setText("Generating…")
-        self.message.setStyleSheet(f"color: {theme.current().muted};")
+        theme.set_status(self.message, "muted")
         self.generate_button.setEnabled(False)
         task = Task(lambda: builders.build(self.kind, name, values))
         task.signals.done.connect(lambda frame: (self.generate_button.setEnabled(True), self._show(frame)))
@@ -429,7 +429,7 @@ class ASEBuildDialog(QDialog):
     def _failed(self, message):
         self.frame = None
         self.message.setText(f"⚠ {message}")
-        self.message.setStyleSheet(f"color: {theme.current().danger};")
+        theme.set_status(self.message, "danger")
         self.build_button.setEnabled(False)
 
     def _show(self, frame):

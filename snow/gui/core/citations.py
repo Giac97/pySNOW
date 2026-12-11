@@ -56,6 +56,35 @@ REFERENCES = {
                  "145", "054103", "2016", "10.1063/1.4959605"),
     "ecd_units": ("article", "Stephens, P. J. and Harada, N.", "ECD cotton effect approximated by the Gaussian curve "
                   "and other methods", "Chirality", "22", "229", "2010", "10.1002/chir.20733"),
+    "casida": ("inproceedings", "Casida, M. E.", "Time-dependent density functional response theory for molecules",
+               "Recent Advances in Density Functional Methods, Part I", "1", "155", "1995",
+               "10.1142/9789812830586_0005"),
+    "gpaw_lrtddft": ("article", "Walter, M. and Häkkinen, H. and Lehtovaara, L. and Puska, M. and Enkovaara, J. and "
+                     "Rostgaard, C. and Mortensen, J. J.", "Time-dependent density-functional theory in the projector "
+                     "augmented-wave method", "J. Chem. Phys.", "128", "244101", "2008", "10.1063/1.2943138"),
+    "yabana_bertsch": ("article", "Yabana, K. and Bertsch, G. F.", "Time-dependent local-density approximation "
+                       "in real time", "Phys. Rev. B", "54", "4484", "1996", "10.1103/PhysRevB.54.4484"),
+    "gpaw_lcaotddft": ("article", "Kuisma, M. and Sakko, A. and Rossi, T. P. and Larsen, A. H. and Enkovaara, J. "
+                       "and Lehtovaara, L. and Rantala, T. T.", "Localized surface plasmon resonance in silver "
+                       "nanoparticles: Atomistic first-principles time-dependent density-functional theory "
+                       "calculations", "Phys. Rev. B", "91", "115431", "2015", "10.1103/PhysRevB.91.115431"),
+    "rt_ecd": ("article", "Makkonen, E. and Rossi, T. P. and Larsen, A. H. and Lopez-Acevedo, O. and Rinke, P. "
+               "and Kuisma, M. and Chen, X.", "Real-time time-dependent density functional theory implementation "
+               "of electronic circular dichroism applied to nanoscale metal-organic clusters", "J. Chem. Phys.",
+               "154", "114102", "2021", "10.1063/5.0038904"),
+    "mom": ("article", "Gilbert, A. T. B. and Besley, N. A. and Gill, P. M. W.", "Self-consistent field calculations "
+            "of excited states using the maximum overlap method (MOM)", "J. Phys. Chem. A", "112", "13164", "2008",
+            "10.1021/jp801738f"),
+    "gpaw_excited": ("article", "Levi, G. and Ivanov, A. V. and Jónsson, H.", "Variational density functional "
+                     "calculations of excited states via direct optimization", "J. Chem. Theory Comput.", "16",
+                     "6968", "2020", "10.1021/acs.jctc.0c00597"),
+    "spin_purification": ("article", "Ziegler, T. and Rauk, A. and Baerends, E. J.", "On the calculation of multiplet "
+                          "energies by the Hartree-Fock-Slater method", "Theor. Chim. Acta", "43", "261", "1977",
+                          "10.1007/BF00551551"),
+    "regc": ("article", "Zhou, Y. and Scheffler, M. and Ghiringhelli, L. M.", "Determining surface phase diagrams "
+             "including anharmonic effects", "Phys. Rev. B", "100", "174106", "2019", "10.1103/PhysRevB.100.174106"),
+    "mbar": ("article", "Shirts, M. R. and Chodera, J. D.", "Statistically optimal analysis of samples from multiple "
+             "equilibrium states", "J. Chem. Phys.", "129", "124105", "2008", "10.1063/1.2978177"),
     "mulliken": ("article", "Mulliken, R. S.", "Electronic Population Analysis on LCAO-MO Molecular Wave Functions. I",
                  "J. Chem. Phys.", "23", "1833", "1955", "10.1063/1.1740588"),
     "wiberg": ("article", "Wiberg, K. B.", "Application of the Pople-Santry-Segal CNDO method to the "
@@ -330,6 +359,57 @@ def _results_items(directory):
                                     f"as total energy differences (ΔSCF) with a {data['hole']} core hole on each "
                                     f"inequivalent atom, with GPAW and the {data['xc']} functional.",
                                     ["gpaw", "gpaw_core"]))
+        elif kind == "uvvis" and data.get("uvvis", {}).get("continuous"):
+            uv = data["uvvis"]
+            chiral = bool(uv.get("R_per_eV"))
+            items.append(MethodItem(f"UV/Vis absorption{' and electronic circular dichroism' if chiral else ''} "
+                                    f"spectra were computed by real-time time-dependent density functional theory "
+                                    f"(delta-kick method) with the LCAO implementation of GPAW, the {data['xc']} "
+                                    f"functional, the {data['basis']} basis set and a real-space grid of "
+                                    f"{data['h']:g} Å: kicks along {', '.join(uv['directions'])} were propagated "
+                                    f"for {data['total_fs']:g} fs with a {data['dt_as']:g} as time step, and the "
+                                    "Fourier transforms of the time-dependent dipole"
+                                    + (" and magnetic" if chiral else "") + " moments were broadened with Gaussian "
+                                    "functions.", ["gpaw", "yabana_bertsch", "gpaw_lcaotddft"]
+                                    + (["rt_ecd"] if chiral else [])))
+        elif kind == "uvvis":
+            rotatory = data.get("uvvis", {}).get("rotatory_strengths") or []
+            chiral = bool(rotatory) and max(abs(x) for x in rotatory) > 1e-3
+            items.append(MethodItem(f"Electronic excitations were computed by linear-response time-dependent density "
+                                    f"functional theory (Casida equation) with GPAW in the projector augmented-wave "
+                                    f"method, the {data['xc']} functional for the ground state and the kernel, a "
+                                    f"real-space grid of {data['h']:g} Å and the Kohn-Sham transitions up to "
+                                    f"{data['energy_range_eV']:g} eV; UV/Vis absorption from the oscillator strengths"
+                                    + (", electronic circular dichroism from the rotatory strengths in the velocity "
+                                       "gauge" if chiral else "")
+                                    + "; spectra were broadened with Gaussian functions.",
+                                    ["gpaw", "casida", "gpaw_lrtddft"] + (["ecd_units"] if chiral else [])))
+        elif kind == "regc":
+            res = data.get("reservoir", {})
+            ladder = (f"{len(data['temperatures_K'])} temperatures × {len(data['mu_grid'][0])} "
+                      + ("H2-type pressures" if res.get("type") == "diatomic" else "chemical potentials"))
+            items.append(MethodItem(f"The coverage of {data['gas']} on the slab was computed by replica-exchange grand "
+                                    f"canonical Monte Carlo (REGC) on a ladder of {ladder}, with the {data['calculator']} "
+                                    "potential; the lowest substrate layers were frozen"
+                                    + (", the others free to relax" if data.get("geometry", {}).get("relax_substrate")
+                                       else "")
+                                    + ". " + ("The gas reservoir was referenced to the diatomic molecule with the "
+                                              "dissociation energy and the isolated-atom energy of the same potential. "
+                                              if res.get("type") == "diatomic" else "")
+                                    + "The samples were reweighted with MBAR into the phase diagram.",
+                                    ["regc", "mbar"]))
+        elif kind == "excited_state":
+            singlet = data["state"].startswith("S1 (spin")
+            items.append(MethodItem(f"The {data['state'].split(' ')[0]} excited state was described by ΔSCF with the "
+                                    f"maximum overlap method in GPAW (LCAO {data['basis']} basis, {data['xc']} "
+                                    "functional), promoting an electron from the HOMO"
+                                    + (f"−{data['hole']}" if data['hole'] else "") + " to the LUMO"
+                                    + (f"+{data['particle']}" if data['particle'] else "")
+                                    + ("; the singlet energy and forces were spin-purified as 2E(mixed) − E(triplet)"
+                                       if singlet else "")
+                                    + ". Absorption and emission energies are vertical energy differences at the "
+                                    "ground- and excited-state minima.",
+                                    ["gpaw", "mom", "gpaw_excited"] + (["spin_purification"] if singlet else [])))
         elif kind == "dataset":
             items.append(MethodItem(f"A training set of {data['n_train'] + data['n_valid']} configurations was "
                                     f"generated by Langevin molecular dynamics at "

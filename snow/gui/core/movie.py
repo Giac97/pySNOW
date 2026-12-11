@@ -8,7 +8,16 @@ import shutil
 import string
 import subprocess
 
-FORMATS = {"MP4 (H.264)": ".mp4", "WebM (VP9)": ".webm", "Animated GIF": ".gif", "PNG frames (folder)": ""}
+FORMATS = {"MP4 (H.264)": ".mp4", "MP4 (H.265/HEVC, smaller)": ".mp4", "WebM (VP9)": ".webm",
+           "MOV (ProRes 4444, for editing)": ".mov", "MKV (FFV1, lossless)": ".mkv", "Animated GIF": ".gif",
+           "PNG frames (folder)": ""}
+# formats keeping a transparent background
+ALPHA_FORMATS = ("WebM (VP9)", "MOV (ProRes 4444, for editing)", "MKV (FFV1, lossless)", "PNG frames (folder)")
+# formats with a quality setting (constant rate factor of x264: 0 lossless, 18 visually lossless, 23 default)
+QUALITY_FORMATS = ("MP4 (H.264)", "MP4 (H.265/HEVC, smaller)", "WebM (VP9)")
+QUALITY_PRESETS = {"Web (small file)": 28, "Presentation (PowerPoint, Keynote)": 21, "High quality": 17,
+                   "Near lossless": 10}
+SPEEDS = ["fast", "medium", "slow"]
 
 
 class _Formatter(string.Formatter):
@@ -68,24 +77,45 @@ def find_ffmpeg():
         return None
 
 
-def ffmpeg_command(ffmpeg, pattern, output, fps, crf=18):
-    """Command encoding the numbered PNG files `pattern` (e.g. frame_%05d.png) into `output`."""
+def ffmpeg_command(ffmpeg, pattern, output, fps, crf=18, alpha=False, encoder=None, speed="slow",
+                   gif_colors=256):
+    """Command encoding the numbered PNG files `pattern` (e.g. frame_%05d.png) into `output`.
+
+    encoder: a key of FORMATS (default: from the extension); crf: quality as the constant rate factor of x264
+    (lower is better; mapped to the scales of x265 and VP9); alpha: keep the transparency (WebM, ProRes 4444,
+    FFV1); speed: fast / medium / slow encoding (slower: smaller files at the same quality)."""
     ext = os.path.splitext(output)[1].lower()
-    cmd = [ffmpeg, "-y", "-loglevel", "error", "-framerate", f"{fps:g}", "-i", pattern,
-           "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]      # H.264/VP9 with yuv420p need even sizes
-    if ext == ".webm":
-        cmd += ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", str(crf + 13), "-pix_fmt", "yuv420p"]
-    elif ext == ".gif":
-        cmd = [ffmpeg, "-y", "-loglevel", "error", "-framerate", f"{fps:g}", "-i", pattern, "-vf",
-               "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4"]
-    else:
-        cmd += ["-c:v", "libx264", "-crf", str(crf), "-preset", "slow", "-pix_fmt", "yuv420p", "-movflags",
-                "+faststart"]
-    return cmd + [output]
+    if encoder is None:
+        encoder = {".webm": "WebM (VP9)", ".gif": "Animated GIF", ".mov": "MOV (ProRes 4444, for editing)",
+                   ".mkv": "MKV (FFV1, lossless)"}.get(ext, "MP4 (H.264)")
+    base = [ffmpeg, "-y", "-loglevel", "error", "-framerate", f"{fps:g}", "-i", pattern]
+    even = ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]      # 4:2:0 chroma needs even sizes
+    x264_speed = {"fast": "fast", "medium": "medium", "slow": "slow"}.get(speed, "slow")
+    if encoder == "Animated GIF":
+        return base + ["-vf", f"split[a][b];[a]palettegen=stats_mode=diff:max_colors={int(gif_colors)}[p];"
+                              "[b][p]paletteuse=dither=bayer:bayer_scale=4", output]
+    if encoder == "WebM (VP9)":
+        cpu = {"fast": "4", "medium": "2", "slow": "1"}.get(speed, "1")
+        return base + even + ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", str(min(63, int(crf) + 13)),
+                              "-row-mt", "1", "-cpu-used", cpu, "-pix_fmt", "yuva420p" if alpha else "yuv420p",
+                              output]
+    if encoder == "MP4 (H.265/HEVC, smaller)":
+        return base + even + ["-c:v", "libx265", "-crf", str(min(51, int(crf) + 5)), "-preset", x264_speed,
+                              "-tag:v", "hvc1", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                              "-x265-params", "log-level=error", output]
+    if encoder == "MOV (ProRes 4444, for editing)":
+        return base + ["-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le" if alpha else
+                       "yuv444p10le", "-vendor", "apl0", output]
+    if encoder == "MKV (FFV1, lossless)":
+        return base + ["-c:v", "ffv1", "-level", "3", "-pix_fmt", "bgra" if alpha else "bgr0", output]
+    return base + even + ["-c:v", "libx264", "-crf", str(int(crf)), "-preset", x264_speed, "-pix_fmt", "yuv420p",
+                          "-movflags", "+faststart", output]
 
 
-def assemble(frames_dir, output, fps, prefix="frame_"):
-    """Encode the PNG files `prefix#####.png` of `frames_dir` into `output` (.mp4, .webm or .gif)."""
+def assemble(frames_dir, output, fps, prefix="frame_", alpha=False, encoder=None, crf=18, speed="slow",
+             gif_colors=256):
+    """Encode the PNG files `prefix#####.png` of `frames_dir` into `output` (encoder and options: see
+    ffmpeg_command)."""
     files = sorted(glob.glob(os.path.join(frames_dir, f"{prefix}*.png")))
     if not files:
         raise ValueError("No frames were rendered")
@@ -94,7 +124,7 @@ def assemble(frames_dir, output, fps, prefix="frame_"):
     if ext == ".gif" and ffmpeg is None:
         from PIL import Image
         images = [Image.open(f).convert("RGB") for f in files]
-        images = [im.convert("P", palette=Image.ADAPTIVE, colors=255) for im in images]
+        images = [im.convert("P", palette=Image.ADAPTIVE, colors=min(255, int(gif_colors))) for im in images]
         images[0].save(output, save_all=True, append_images=images[1:], duration=int(round(1000 / fps)), loop=0,
                        optimize=True)
         return output
@@ -102,7 +132,8 @@ def assemble(frames_dir, output, fps, prefix="frame_"):
         raise RuntimeError("ffmpeg was not found: install it (e.g. conda install ffmpeg, or pip install "
                            "imageio-ffmpeg), or export a GIF or PNG frames")
     pattern = os.path.join(frames_dir, f"{prefix}%05d.png")
-    result = subprocess.run(ffmpeg_command(ffmpeg, pattern, output, fps), capture_output=True, text=True)
+    result = subprocess.run(ffmpeg_command(ffmpeg, pattern, output, fps, crf, alpha, encoder, speed,
+                                           gif_colors), capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"ffmpeg failed: {(result.stderr or result.stdout).strip()[-500:]}")
     return output

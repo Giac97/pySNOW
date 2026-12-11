@@ -11,8 +11,10 @@ from snow.gui.core.qe import StructureOptions, build_cell
 from snow.misc.constants import mass as ATOMIC_MASS
 
 TASKS = ["single point", "minimize", "minimize (atoms + box)", "md nve", "md nvt", "md npt", "md langevin",
-         "protocol (stages)"]
+         "protocol (stages)", "thermal conductivity (Green-Kubo)"]
 PROTOCOL = "protocol (stages)"
+GREEN_KUBO = "thermal conductivity (Green-Kubo)"
+GK_INFO = "green_kubo.json"               # settings of a Green-Kubo run, read by the analysis
 STAGE_KINDS = ("minimize", "md")          # basin hopping is only available with the ASE engine
 
 
@@ -22,6 +24,14 @@ def _task(v):
 
 def _md(v):
     return _task(v).startswith("md")
+
+
+def _gk(v):
+    return _task(v) == GREEN_KUBO
+
+
+def _dynamics(v):
+    return _md(v) or _task(v) in (PROTOCOL, GREEN_KUBO)
 
 
 RUN_FIELDS = [
@@ -34,18 +44,37 @@ RUN_FIELDS = [
     Field("ftol", "float", 1e-6, when=lambda v: _task(v).startswith("minimize"), label="Force tolerance (eV/Å)"),
     Field("maxiter", "int", 10000, when=lambda v: _task(v).startswith("minimize"), label="Max iterations",
           minimum=1, maximum=10**8),
-    Field("timestep", "float", 0.002, when=_md, label="Time step (ps)", tooltip="metal units: 0.001 ps = 1 fs"),
+    Field("timestep", "float", 0.002, when=lambda v: _md(v) or _gk(v), label="Time step (ps)",
+          tooltip="metal units: 0.001 ps = 1 fs"),
     Field("steps", "int", 50000, when=_md, label="Steps", minimum=1, maximum=10**10),
-    Field("temperature", "float", 300.0, when=_md, label="Temperature (K)"),
-    Field("tdamp", "float", 0.1, when=lambda v: _task(v) in ("md nvt", "md npt", "md langevin"),
+    Field("temperature", "float", 300.0, when=lambda v: _md(v) or _gk(v), label="Temperature (K)"),
+    Field("tdamp", "float", 0.1, when=lambda v: _task(v) in ("md nvt", "md npt", "md langevin", GREEN_KUBO),
           label="Temperature damping (ps)"),
+    Field("gk_equil", "int", 20000, when=_gk, label="NVT equilibration steps", minimum=0, maximum=10**10,
+          tooltip="Nosé-Hoover equilibration at the temperature before each NVE production run"),
+    Field("gk_steps", "int", 200000, when=_gk, label="NVE production steps (per run)", minimum=1,
+          maximum=10**10, tooltip="Rounded up to a multiple of sample interval × correlation length"),
+    Field("gk_sample", "int", 5, when=_gk, label="Sample the heat flux every (steps)", minimum=1, maximum=10**6,
+          tooltip="Interval s of the heat flux samples (a few fs: shorter than the fastest vibrations)"),
+    Field("gk_corr", "int", 400, when=_gk, label="Correlation length (samples)", minimum=2, maximum=10**6,
+          tooltip="Number p of correlation times of fix ave/correlate: the HCACF is computed up to "
+                  "s × p × time step (it must decay to zero well before)"),
+    Field("gk_runs", "int", 1, when=_gk, label="Independent runs", minimum=1, maximum=1000,
+          tooltip="Runs with new random velocities (re-equilibrated): κ is averaged over them, their spread "
+                  "gives the error bar"),
+    Field("gk_stress", "choice", "centroid/stress/atom", choices=["centroid/stress/atom", "stress/atom"],
+          when=_gk, label="Per-atom stress",
+          tooltip="centroid/stress/atom is correct for many-body potentials (EAM, Tersoff, ...); stress/atom "
+                  "only for pair potentials"),
     Field("pressure", "float", 0.0, when=lambda v: _task(v) in ("md npt", "minimize (atoms + box)"),
           label="Pressure (bar)"),
     Field("pdamp", "float", 1.0, when=lambda v: _task(v) == "md npt", label="Pressure damping (ps)"),
-    Field("seed", "int", 12345, when=lambda v: _md(v) or _task(v) == PROTOCOL, label="Random seed", minimum=1,
-          maximum=2**31 - 1),
+    Field("seed", "int", 12345, when=_dynamics, label="Random seed", minimum=1, maximum=2**31 - 1),
     Field("thermo", "int", 100, label="Thermo output every", minimum=1, maximum=10**9),
     Field("dump", "int", 100, label="Dump trajectory every (0 = no)", minimum=0, maximum=10**9),
+    Field("dump_velocities", "bool", False, when=_dynamics, label="Dump velocities and image flags",
+          tooltip="vx vy vz ix iy iz in the trajectory: exact VACF / vibrational DOS and unwrapped "
+                  "diffusion (Analysis ▸ Diffusion)"),
     Field("skin", "float", 2.0, label="Neighbor skin (Å)"),
     Field("data_file", "str", "structure.data", label="Data file name"),
 ]
@@ -118,7 +147,7 @@ def pair_lines(potential: LammpsPotential, types) -> list:
     style = potential.style
     names = [os.path.basename(f) for f in potential.files]
     els = " ".join(types)
-    if style in ("eam/alloy", "eam/fs", "tersoff", "sw"):
+    if style in ("eam/alloy", "eam/fs", "adp", "eam/cd", "eam/he", "meam/spline", "pace", "tersoff", "sw"):
         if not names:
             raise ValueError(f"Choose a potential file for pair_style {style}")
         return [f"pair_style      {style}", f"pair_coeff      * * {names[0]} {els}"]
@@ -246,12 +275,20 @@ def input_script(frame, values, potential: LammpsPotential, structure: Structure
     lines += ["thermo_style    custom step temp pe ke etotal press vol", f"thermo          {run['thermo']}",
               "thermo_modify   flush yes"]
     if run["dump"] > 0 and task != "single point":
-        lines += [f"dump            traj all custom {run['dump']} trajectory.lammpstrj id type element x y z fx fy fz",
+        extra = " vx vy vz ix iy iz" if run.get("dump_velocities") else ""
+        lines += [f"dump            traj all custom {run['dump']} trajectory.lammpstrj id type element x y z fx fy fz"
+                  + extra,
                   f"dump_modify     traj element {' '.join(types)} sort id"]
     lines.append("")
 
     if task == PROTOCOL:
         lines += protocol_lines(stages or [], periodic, mobile, run["seed"])
+    elif task == GREEN_KUBO:
+        if not all(periodic):
+            raise ValueError("Green-Kubo thermal conductivity needs a periodic cell in all directions")
+        if fixed:
+            raise ValueError("Green-Kubo thermal conductivity: unfix the selected atoms (NVE of all atoms)")
+        lines += green_kubo_lines(run)
     elif task == "single point":
         lines += ["run             0"]
     elif task.startswith("minimize"):
@@ -281,6 +318,65 @@ def input_script(frame, values, potential: LammpsPotential, structure: Structure
     return "\n".join(lines) + "\n"
 
 
+def green_kubo_steps(run):
+    """NVE steps per production run: a multiple of the correlation window (sample interval × length)."""
+    window = run["gk_sample"] * run["gk_corr"]
+    return max(1, -(-run["gk_steps"] // window)) * window
+
+
+def green_kubo_lines(run) -> list:
+    """Heat flux J of the atoms (compute heat/flux from per-atom kinetic, potential energies and stresses) during
+    NVE runs after an NVT equilibration, for the Green-Kubo thermal conductivity
+    κ = V / (kB T²) ∫ <J(0)·J(t)> dt.
+
+    Every run r writes the flux components (J·V, eV·Å/ps) every s steps to heatflux_r.dat (fix ave/time) and their
+    running autocorrelation to hcacf_r.dat (fix ave/correlate); runs start from new random velocities."""
+    t, s, p = run["temperature"], run["gk_sample"], run["gk_corr"]
+    if t <= 0:
+        raise ValueError("Green-Kubo: the temperature must be > 0 K")
+    steps = green_kubo_steps(run)
+    stress = run.get("gk_stress", "centroid/stress/atom")
+    lines = ["# --- Green-Kubo thermal conductivity: heat flux autocorrelation in NVE",
+             f"timestep        {run['timestep']:g}",
+             "compute         gk_ke all ke/atom",
+             "compute         gk_pe all pe/atom",
+             f"compute         gk_stress all {stress} NULL virial",
+             "compute         gk_flux all heat/flux gk_ke gk_pe gk_stress",
+             ""]
+    for r in range(1, run["gk_runs"] + 1):
+        lines += [f"# run {r}: equilibration (NVT) and production (NVE)",
+                  f"velocity        all create {t:g} {run['seed'] + r} mom yes rot yes dist gaussian"]
+        if run["gk_equil"] > 0:
+            lines += [f"fix             integrate all nvt temp {t:g} {t:g} {run['tdamp']:g}",
+                      f"run             {run['gk_equil']}",
+                      "unfix           integrate"]
+        lines += ["fix             integrate all nve",
+                  f"fix             gk_series all ave/time {s} 1 {s} c_gk_flux[1] c_gk_flux[2] c_gk_flux[3] "
+                  f"c_thermo_temp file heatflux_{r}.dat",
+                  f"fix             gk_corr all ave/correlate {s} {p} {s * p} c_gk_flux[1] c_gk_flux[2] "
+                  f"c_gk_flux[3] type auto file hcacf_{r}.dat ave running",
+                  f"run             {steps}",
+                  "unfix           gk_corr",
+                  "unfix           gk_series",
+                  "unfix           integrate",
+                  ""]
+    return lines
+
+
+def green_kubo_info(frame, values, structure: StructureOptions) -> str:
+    """JSON settings of a Green-Kubo run (written next to the input) used by the analysis of its outputs."""
+    import json
+    run = values["Run"]
+    cell, _, _ = build_cell(frame, structure)
+    return json.dumps({"pysnow_lammps": "green_kubo", "units": "metal", "temperature": run["temperature"],
+                       "volume": abs(float(np.linalg.det(cell))), "timestep": run["timestep"],
+                       "sample_every": run["gk_sample"], "correlation_length": run["gk_corr"],
+                       "production_steps": green_kubo_steps(run), "runs": run["gk_runs"],
+                       "flux_files": [f"heatflux_{r}.dat" for r in range(1, run["gk_runs"] + 1)],
+                       "correlation_files": [f"hcacf_{r}.dat" for r in range(1, run["gk_runs"] + 1)],
+                       "n_atoms": int(frame.n_atoms)}, indent=1)
+
+
 def rgl_table_name(types):
     return "".join(dict.fromkeys(types)) + "_rgl.eam.fs"
 
@@ -301,5 +397,5 @@ def potential_files(potential: LammpsPotential) -> dict:
     return {os.path.basename(f): f for f in potential.files if f}
 
 
-__all__ = ["RUN_FIELDS", "LammpsPotential", "SMATBPair", "data_file", "input_script", "potential_files",
+__all__ = ["RUN_FIELDS", "GREEN_KUBO", "green_kubo_lines", "green_kubo_info", "LammpsPotential", "SMATBPair", "data_file", "input_script", "potential_files",
            "generated_potential", "lammps_box", "default_values"]

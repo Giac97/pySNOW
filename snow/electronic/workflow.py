@@ -238,12 +238,16 @@ PROGRESS = re.compile(r"(total energy\s+=|estimated scf accuracy|convergence has
                       r"%%%%)")
 
 
-def _read(path):
+def read_text(path):
+    """Contents of a text file ("" if it cannot be read), undecodable bytes replaced."""
     try:
         with open(path, errors="replace") as f:
             return f.read()
     except OSError:
         return ""
+
+
+_read = read_text
 
 
 def run_workflow(config_path, log=print):
@@ -254,6 +258,7 @@ def run_workflow(config_path, log=print):
     os.chdir(directory)
     prefix, stop_file = cfg["prefix"], cfg.get("stop_file", "STOP_SNOW")
     results = {"pysnow_results": "electronic", "prefix": prefix, "labels": cfg.get("labels", {}),
+               "task": cfg.get("task"), "settings": cfg.get("settings", {}),
                "path": cfg.get("path", ""), "lattice": cfg.get("lattice", ""), "steps": [], "directory": directory}
     structure = (None, None)
     scf_text = ""
@@ -267,14 +272,23 @@ def run_workflow(config_path, log=print):
         if structure[1]:
             text = apply_structure(text, *structure)
         if step.get("nbnd") and scf_text:
-            text = set_nbnd(text, bands_needed(scf_text, cfg.get("band_factor", 1.3)))
-        with open(inp, "w") as f:
-            f.write(text)
-        argv = [a.replace("{input}", inp) for a in cfg["commands"][step["program"]]]
+            text = set_nbnd(text, bands_needed(scf_text, step.get("band_factor", cfg.get("band_factor", 1.3))))
+        if step["program"] == "pw.x" or not step.get("args"):
+            with open(inp, "w") as f:
+                f.write(text)
+        program = cfg["commands"].get(step["program"]) or [step["program"], "-in", "{input}"]
+        if step.get("args"):              # e.g. wannier90.x -pp seed: the program without its MPI launcher
+            exe = program[program.index("-in") - 1] if "-in" in program else program[0]
+            argv = [a.replace("{program}", exe).replace("{input}", inp) for a in step["args"]]
+        elif step.get("stdin"):           # programs reading their input from the standard input
+            argv = [a for a in program if a not in ("-in", "{input}")]
+        else:
+            argv = [a.replace("{input}", inp) for a in program]
         log(f"=== Step {k + 1}/{len(cfg['steps'])}: {name} ({' '.join(argv)}) ===")
         t0 = time.time()
+        stdin = open(inp) if step.get("stdin") else subprocess.DEVNULL
         with open(out, "w") as fout:
-            proc = subprocess.Popen(argv, stdout=fout, stderr=subprocess.STDOUT, cwd=directory)
+            proc = subprocess.Popen(argv, stdout=fout, stderr=subprocess.STDOUT, cwd=directory, stdin=stdin)
             seen = 0
             while proc.poll() is None:
                 time.sleep(1.0)
@@ -292,8 +306,19 @@ def run_workflow(config_path, log=print):
             for line in body[seen:].splitlines():
                 if PROGRESS.search(line):
                     log(f"  {name}: {line.strip()}")
-        ok = proc.returncode == 0 and "JOB DONE" in body
+        if stdin is not subprocess.DEVNULL:
+            stdin.close()
+        marker = step.get("marker", "JOB DONE")
+        ok = proc.returncode == 0 and (marker is None or marker in body)
+        if ok and step.get("product") and not os.path.isfile(step["product"]):
+            ok = False
         results["steps"].append({"name": name, "output": out, "ok": ok, "seconds": time.time() - t0})
+        if ok and step.get("collect"):
+            from snow.electronic.qe_tasks import collect
+            try:
+                collect(step, body, results, cfg, directory)
+            except Exception as err:          # the run goes on; the panel shows what was read
+                log(f"Could not read the results of {name}: {type(err).__name__}: {err}")
         if not ok:
             log(f"Step {name} failed (exit code {proc.returncode}); see {out}")
             break
@@ -317,6 +342,14 @@ def run_workflow(config_path, log=print):
     if "fermi" not in results:
         results["fermi"] = results.get("fermi_scf")
     results["seconds"] = time.time() - t_start
+    kind = cfg.get("results_kind")
+    if kind:                     # QE tasks (snow.electronic.qe_tasks): the kind of their main results
+        results = dict(results, pysnow_results=results.get("pysnow_results") if kind == "electronic" else kind)
+        for key in ("elements", "positions", "cell", "periodic", "masses", "configs"):
+            if key in cfg and key not in results:
+                results[key] = cfg[key]
+        if kind == "uvvis":
+            results.setdefault("method", f"TDDFPT (Quantum ESPRESSO, {cfg['settings'].get('method')})")
     with open("workflow.json", "w") as f:
         json.dump(results, f, indent=1)
     log(f"Workflow finished in {results['seconds']:.0f} s")

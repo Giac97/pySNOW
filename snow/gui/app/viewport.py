@@ -100,12 +100,18 @@ class Viewport(QWidget):
     atomsDragged = Signal(list, list)    # (atoms, displacement vector) at the end of a drag in move mode
     contextRequested = Signal(int, object)   # right click (no drag): atom under the cursor (-1) and world point
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, offscreen_size=None):
+        """offscreen_size=(w, h): no window, an off-screen plotter of that size (background movie renders)."""
         super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        self.plotter = QtInteractor(self)
-        layout.addWidget(self.plotter.interactor)
+        self.offscreen = offscreen_size is not None
+        if self.offscreen:
+            import pyvista as pv
+            self.plotter = pv.Plotter(off_screen=True, window_size=[int(offscreen_size[0]), int(offscreen_size[1])])
+        else:
+            layout = QVBoxLayout(self)
+            layout.setContentsMargins(0, 0, 0, 0)
+            self.plotter = QtInteractor(self)
+            layout.addWidget(self.plotter.interactor)
         self.settings = RenderSettings()
         self.frame = None
         self.annotations = []          # see snow.gui.core.annotations
@@ -121,12 +127,13 @@ class Viewport(QWidget):
         self._occlusion = (None, None)                   # (key, exposure) of the last frame
         self._apply_static_settings()
         self._press_pos = None
-        iren = self.plotter.iren
-        iren.add_observer("LeftButtonPressEvent", self._on_press)
-        iren.add_observer("LeftButtonReleaseEvent", self._on_release)
-        iren.add_observer("MouseMoveEvent", self._on_move)
-        iren.add_observer("RightButtonPressEvent", self._on_right_press)
-        iren.add_observer("RightButtonReleaseEvent", self._on_right_release)
+        if not self.offscreen:
+            iren = self.plotter.iren
+            iren.add_observer("LeftButtonPressEvent", self._on_press)
+            iren.add_observer("LeftButtonReleaseEvent", self._on_release)
+            iren.add_observer("MouseMoveEvent", self._on_move)
+            iren.add_observer("RightButtonPressEvent", self._on_right_press)
+            iren.add_observer("RightButtonReleaseEvent", self._on_right_release)
         self._right_press = None
         self._center_animate = False
         self._anim_timer = QTimer(self)
@@ -139,7 +146,14 @@ class Viewport(QWidget):
     # --- public API ----------------------------------------------------------------------------
 
     def close(self):
+        if self.plotter is None:
+            return
         self.plotter.close()
+        if self.offscreen:           # released now, not by the garbage collector at exit (noisy pyvista errors)
+            import gc
+            self.plotter.deep_clean()
+            self.plotter = None
+            gc.collect()
         super().close()
 
     def set_settings(self, settings: RenderSettings):

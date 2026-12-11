@@ -90,6 +90,10 @@ def _parse_frame(lines, i, n):
     else:
         elements = ["X"] * n
     forces = np.column_stack([numeric(c) for c in ("fx", "fy", "fz")]) if "fx" in col else None
+    # image flags only complete wrapped positions: xu/xsu are already unwrapped
+    wrapped = names[0] in ("x", "xs")
+    images = np.column_stack([numeric(c) for c in ("ix", "iy", "iz")]).astype(int) \
+        if wrapped and all(c in col for c in ("ix", "iy", "iz")) else None
     skip = {"id", "type", "element", "x", "y", "z", "xu", "yu", "zu", "xs", "ys", "zs", "xsu", "ysu", "zsu",
             "fx", "fy", "fz", "ix", "iy", "iz"}
     properties = {}
@@ -99,6 +103,8 @@ def _parse_frame(lines, i, n):
                 properties[c] = numeric(c)
             except ValueError:
                 pass
+    if images is not None:
+        properties["Periodic image"] = images         # unwrapped position = position + image @ cell
     return {"step": step, "elements": elements, "positions": pos, "cell": cell, "origin": origin,
             "pbc": pbc, "forces": forces, "properties": properties}
 
@@ -144,7 +150,7 @@ def read_lammps_log(path: str) -> dict:
     with open(path, errors="replace") as f:
         lines = f.read().splitlines()
     out = {"version": "", "thermo": {}, "dumps": [], "minimize": False, "run": False, "status": "running",
-           "error": "", "messages": []}
+           "error": "", "messages": [], "timesteps": [], "units": "lj"}
     columns = None
     for line in lines:
         s = line.strip()
@@ -154,6 +160,12 @@ def read_lammps_log(path: str) -> dict:
             parts = s.split()
             if parts[3] in ("custom", "atom"):
                 out["dumps"].append(parts[5])
+        elif re.match(r"^timestep\s+[-+.\deE]+\s*(#.*)?$", s):
+            out["timesteps"].append(float(s.split()[1]))
+        elif re.match(r"^units\s+\w+", s):
+            out["units"] = s.split()[1]
+        elif re.match(r"^kim[_ ]init\s+\S+\s+\w+", s):
+            out["units"] = s.split()[-1] if s.startswith("kim_init") else s.split()[3]
         elif s.startswith("minimize"):
             out["minimize"] = True
         elif re.match(r"^run\s+\d+", s):
@@ -239,6 +251,27 @@ def attach_thermo(steps, thermo, start=0):
     return first_missing
 
 
+# time unit of the 'timestep' command in ps
+_TIME_UNITS = {"metal": 1.0, "real": 1e-3, "electron": 1e-3 * 2.418884e-2, "si": 1e12, "cgs": 1e12, "micro": 1e6,
+               "nano": 1e3}
+
+
+def attach_time(steps, info):
+    """Time (ps) of the steps = timestep number × the time step of the log (when a single one is used: with
+    several 'timestep' commands the time is ambiguous and left out); a thermo 'Time' column takes precedence."""
+    dts = set(info.get("timesteps", []))
+    factor = _TIME_UNITS.get(info.get("units", "lj"))
+    for step in steps:
+        t = step.extra.get("Time")
+        if t is not None and factor is not None:
+            step.time = float(t) * factor
+        elif len(dts) == 1 and factor is not None:
+            step.time = step.extra["Timestep"] * next(iter(dts)) * factor
+    if len(dts) == 1 and factor is not None:
+        for step in steps:
+            step.extra["Time step (ps)"] = next(iter(dts)) * factor
+
+
 def read_lammps_run(path: str) -> RunOutput:
     """A run from a dump file (with its log, if found) or from a log file (with the dumps it wrote)."""
     with open(path, errors="replace") as f:
@@ -263,6 +296,7 @@ def read_lammps_run(path: str) -> RunOutput:
     out.calculation = "minimize" if info["minimize"] and not info["run"] else "md" if info["run"] else "dump"
     out.steps = [make_step(fr) for fr in frames]
     attach_thermo(out.steps, thermo)
+    attach_time(out.steps, info)
     out.pbc = frames[0]["pbc"] if frames else None
     out.series = {name: (thermo["Step"], values) for name, values in thermo.items()
                   if name != "Step" and "Step" in thermo and len(values) == len(thermo["Step"])}

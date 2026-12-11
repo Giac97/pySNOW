@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QComboBox, QFileDialog, QFormLayout, QHBoxLayout,
 
 from snow.gui.app import icons, theme
 from snow.gui.app.input_widgets import page_frame
+from snow.gui.core.runners import in_own_env
 
 _FOUND = {}   # (code, path) -> probed executable, once per session
 
@@ -98,8 +99,9 @@ class ExecutionPage(QWidget):
         self.executable.setEditText(state.get("executable", ""))
         self.executable.lineEdit().setPlaceholderText("detected automatically")
         self.executable.currentTextChanged.connect(lambda _t: self._executable_changed())
-        self.executable.activated.connect(
-            lambda i: self.executable.setEditText(self.executable.itemData(i) or self.executable.itemText(i)))
+        self.executable.activated.connect(self._activated)
+        self.executable.lineEdit().textEdited.connect(lambda _t: setattr(self, "_explicit", True))
+        self._explicit = False     # chosen by the user in this session (otherwise pySNOW's own installation wins)
         row.addWidget(self.executable, 1)
         browse = QPushButton()
         browse.setIcon(icons.icon("open"))
@@ -172,10 +174,15 @@ class ExecutionPage(QWidget):
 
     # --- executables ---------------------------------------------------------------------------
 
+    def _activated(self, i):
+        self._explicit = True
+        self.executable.setEditText(self.executable.itemData(i) or self.executable.itemText(i))
+
     def _browse(self):
         path, _ = QFileDialog.getOpenFileName(self, TITLES.get(self.code, "Executable"),
                                               os.path.dirname(self.executable.currentText()))
         if path:
+            self._explicit = True
             self.executable.setEditText(path)
 
     def _install(self):
@@ -213,8 +220,11 @@ class ExecutionPage(QWidget):
             self.executable.addItem(icons.icon("check" if good else "warning", color=t.success if good else t.danger),
                                     exe.label(), exe.path)
         known = _FOUND.get((self.code, current))
+        own = [e for e in usable if in_own_env(e.path)]
         if not current or (known is not None and (not known.ok or self.check(known)) and usable):
             current = usable[0].path if usable else (executables[0].path if executables else "")
+        elif own and not self._explicit and not in_own_env(current):
+            current = own[0].path      # a remembered choice gives way to the programs installed from Tools
         self.executable.setEditText(current)
         self.executable.blockSignals(False)
         self.worker.say(f"{len(usable)} usable executable(s) found." if usable else
@@ -239,15 +249,15 @@ class ExecutionPage(QWidget):
         t = theme.current()
         if exe is None:
             self.info.setText("Not checked yet: it is checked when the run starts." if path else "")
-            self.info.setStyleSheet(f"color: {t.muted};")
+            theme.set_status(self.info, "muted")
         elif not exe.ok:
             self.info.setText(f"⚠ Not working: {exe.error}")
-            self.info.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.info, "danger")
         else:
             problem = self.check(exe)
             self.info.setText(exe.label().split("  ", 1)[-1].strip("()") +
                               (f"<br><span style='color:{t.danger}'>⚠ {problem}</span>" if problem else ""))
-            self.info.setStyleSheet(f"color: {t.muted};")
+            theme.set_status(self.info, "muted")
         self.ranks.setEnabled(exe is None or (exe.ok and exe.mpi))
         self.on_change()
 

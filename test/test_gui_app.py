@@ -45,6 +45,40 @@ def cluster_file(tmp_path):
     return str(path)
 
 
+def test_theme_text_is_legible(app):
+    """Every text role of every preset reaches WCAG AA (4.5:1) on the backgrounds it is drawn on, and so does the
+    text on the accent fill, also for a custom theme with poorly chosen colors."""
+    from dataclasses import replace
+    from snow.gui.app import theme
+    poor = replace(theme.LIGHT, name="poor", muted="#c0c0c0", danger="#ff9090", success="#90e090", warning="#ffe080",
+                   accent="#8ab4ff", accent_text="#ffffff")
+    for t in [*theme.PRESETS.values(), poor]:
+        t = theme.legible(t)
+        for role in ("text", "muted", "danger", "warning", "success"):
+            for bg in (t.window, t.surface, t.raised):
+                assert theme.contrast(getattr(t, role), bg) >= 4.5, (t.name, role, bg)
+        assert theme.contrast(t.accent_text, t.accent_fill) >= 4.5, t.name
+        assert min(theme.contrast(t.accent_fg, bg) for bg in (t.window, t.surface)) >= 4.5, t.name
+
+
+def test_status_follows_theme(app):
+    """A status label takes its color from the application style sheet, so it changes with the theme."""
+    from PySide6.QtGui import QPalette
+    from PySide6.QtWidgets import QLabel
+    from snow.gui.app import theme
+    label = QLabel("x")
+    try:
+        for name in ("dark", "light"):
+            t = theme.apply(app, name)
+            theme.set_status(label, "danger")
+            label.ensurePolished()
+            assert label.palette().color(QPalette.WindowText).name() == t.danger
+            theme.set_status(label)
+            assert label.property("status") is None
+    finally:
+        theme.apply(app, "dark")
+
+
 def test_console(app):
     from snow.gui.app.console import PythonConsole
     ns = {"value": 21}
@@ -483,12 +517,12 @@ def test_movie_povray_parallel_frames(app, window, tmp_path):
     d.height_px.setValue(90)
     d.pov_quality.setCurrentText("Draft")
     d.pov_parallel.setValue(2)
-    assert d.pov_quality.isEnabled() and d.pov_parallel.isEnabled()
+    assert d._rf.isRowVisible(d.pov_quality) and d._rf.isRowVisible(d.parallel_widget)
     out = tmp_path / "frames"
     t = time.time()
-    written = d.render([(0, None)] * 5, str(out), "")
+    written = d.render([d.specs()[0]] * 5, str(out), "")
     assert written == str(out), time.time() - t
-    files = sorted(os.listdir(out))
+    files = sorted(f for f in os.listdir(out) if f.endswith(".png"))     # (+ snow_movie.json, for resuming)
     assert files == [f"frame_{k:05d}.png" for k in range(5)]
     assert all(os.path.getsize(out / f) > 0 for f in files)
     d.reject()
@@ -534,13 +568,13 @@ def test_movie_tachyon(app, window, tmp_path):
     pump(app, lambda: w.output is not None)
     d = MovieDialog(w)
     d.renderer.setCurrentText("Tachyon")
-    assert d.pov_quality.isEnabled() and not d.scale.isEnabled()
+    assert d._rf.isRowVisible(d.pov_quality) and not d._rf.isRowVisible(d.scale)
     d.width_px.setValue(120)
     d.height_px.setValue(90)
     d.pov_quality.setCurrentText("Draft")
     out = tmp_path / "frames"
-    assert d.render([(0, None)] * 3, str(out), "") == str(out)
-    assert sorted(os.listdir(out)) == [f"frame_{k:05d}.png" for k in range(3)]
+    assert d.render([d.specs()[0]] * 3, str(out), "") == str(out)
+    assert sorted(f for f in os.listdir(out) if f.endswith(".png")) == [f"frame_{k:05d}.png" for k in range(3)]
     d.reject()
 
 
@@ -616,11 +650,13 @@ def test_xtb_results_panels(app, window, tmp_path):
     assert w.show_results(str(path))
     panel = w._results_tabs["xTB properties"]
     assert panel.tabs.count() == 4 and panel.atoms_table.rowCount() == n
-    panel.uv_axis.setCurrentText("Energy (eV)")
-    assert panel.has_ecd and panel.uv_kind.count() == 3 and len(panel.uv_fig.axes) == 4   # UV/Vis + ECD, twins
-    panel.uv_kind.setCurrentText("ECD")
-    panel.mirror.setChecked(True)
-    assert len(panel.uv_fig.axes) == 2
+    spectra = panel.spectra
+    spectra.axis.setCurrentText("Energy (eV)")
+    assert spectra.has_ecd and spectra.kind.count() == 3
+    n_both = len(spectra.fig.axes)                     # UV/Vis + ECD (with their twin axes)
+    spectra.kind.setCurrentText("ECD")
+    spectra.mirror.setChecked(True)
+    assert 0 < len(spectra.fig.axes) < n_both
     panel.show_property("Fukui f+")
     assert pump(app, lambda: w.output is not None and "Fukui f+" in w.output.properties)
     pump(app, lambda: w.output.color_legend is not None)

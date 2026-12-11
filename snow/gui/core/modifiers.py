@@ -2458,6 +2458,57 @@ class RemoveSolvent(Modifier):
                 "elements, coords = elements[~_solv], coords[~_solv]"]
 
 
+@register
+class SolvationShell(Modifier):
+    label = "Solvation shell"
+    category = "Modification"
+    modifies_structure = True
+    description = ("Keeps the solute and the solvent molecules within a distance of it (or the n nearest ones), "
+                   "frame by frame: microsolvated clusters from an MD trajectory, e.g. for spectra or conformer "
+                   "averaging. Molecules come from the 'Molecule' property (Build → Solvate) or from the bonds; "
+                   "periodic images are gathered so that the cluster is whole.")
+    params = [
+        Param("solute", "Solute (expression)", "expression", "Solvent == 0",
+              tooltip="e.g. Solvent == 0 (structures from Build → Solvate), Molecule == 0, Index < 24"),
+        Param("radius", "Shell radius (Å)", "float", 4.0, 0.5, 50.0, 0.5, 2),
+        Param("nearest", "Or the nearest molecules (0 = radius)", "int", 0, 0, 10000, 1),
+        Param("action", "Atoms outside the shell", "choice", "delete", choices=["delete", "select",
+                                                                              "make transparent"]),
+        Param("whole", "Make the molecules whole (non-periodic cluster)", "bool", True),
+    ]
+
+    def apply(self, frame, ctx):
+        from snow.build.solvate import gather_shell, molecules, solvation_shell
+        note = ""
+        if "Solvent" in self["solute"] and "Solvent" not in frame.properties:
+            mol = molecules(frame)        # not from Build → Solvate: the largest molecule is the solute
+            ids, counts = np.unique(mol, return_counts=True)
+            solute = mol == ids[np.argmax(counts)]
+            note = "largest molecule (no Solvent property)"
+        else:
+            solute = np.asarray(expressions.evaluate(frame, self["solute"])).astype(bool)
+        keep = solvation_shell(frame, solute, self["radius"], self["nearest"])
+        action = self["action"]
+        if action == "delete":
+            positions = gather_shell(frame, keep) if self["whole"] else frame.positions[keep]
+            out = frame.subset(keep)
+            out.positions = np.asarray(positions, float)
+            if self["whole"]:
+                out.box, out.pbc = None, (False, False, False)
+        elif action == "select":
+            out = frame.copy()
+            out.properties["Selection"] = (~keep).astype(int)
+        else:
+            out = frame.copy()
+            old = np.asarray(frame.properties.get("Transparency", np.zeros(frame.n_atoms)), float)
+            out.properties["Transparency"] = np.where(keep, old, np.maximum(old, 0.85))
+        out.attributes["Shell molecules"] = int(len(np.unique(molecules(frame)[keep])) - 1)
+        if note:
+            out.attributes["Solute"] = note
+        out.attributes["Number of atoms"] = out.n_atoms
+        return out
+
+
 # --------------------------------------------------------------------------------------------
 # Volumetric data (densities, orbitals, potentials, ELF)
 # --------------------------------------------------------------------------------------------
@@ -2850,3 +2901,131 @@ class EnvironmentLearning(Modifier):
         return [f"_x, _ = fingerprints(elements, coords, {self['cutoff'] or 3.5})",
                 f"_model = EnvironmentModel({self['clusters']}, {self['method']!r}).fit(_x)",
                 "props['Environment cluster'], props['Outlier score'], _ = _model.predict(_x)"]
+
+
+# --------------------------------------------------------------------------------------------
+# Bader charges of a density grid
+# --------------------------------------------------------------------------------------------
+
+_VALENCE_CHOICES = ["atomic number (all-electron density)", "valences below", "none (populations only)"]
+
+
+@register
+class BaderCharges(Modifier):
+    label = "Bader charges"
+    category = "Electronic"
+    description = ("Atomic charges from the electron density on the grid: every grid point belongs to the density "
+                   "maximum reached by steepest ascent (Bader basins, zero-flux surfaces), every maximum to its "
+                   "nearest atom. The bader program (Henkelman group) is used when installed, otherwise a numpy "
+                   "on-grid partition. Charge = electrons of the atom − electrons in its basin: the atomic number "
+                   "for an all-electron density with the cores (GPAW all-electron, QE pp.x plot_num = 21), the "
+                   "pseudopotential valences for a valence density (then partition with the all-electron "
+                   "density as reference file). Per-atom properties 'Bader charge', 'Bader population' and "
+                   "'Bader volume'.")
+    params = [
+        Param("volume", "Density", "volume", ""),
+        Param("reference", "Reference density for the partition (optional file)", "file", "", allow_empty=True,
+              tooltip="e.g. the all-electron density (cores included) while the volume is the valence density; "
+                      "same grid"),
+        Param("method", "Partition", "choice", "auto", choices=["auto", "bader program", "python"]),
+        Param("valence", "Electrons of the atoms", "choice", _VALENCE_CHOICES[0], choices=_VALENCE_CHOICES),
+        Param("valences", "Valences (e.g. Fe:8 O:6)", "str", "",
+              tooltip="Electrons per element in the density, for 'valences below'"),
+        Param("periodic", "Periodic grid", "choice", "auto", choices=["auto", "yes", "no"],
+              tooltip="auto: the periodic boundaries of the structure, periodic for a cube without a cell "
+                      "(the densities of periodic codes cover the cell; for molecules it does not matter)"),
+        Param("vacuum", "Vacuum threshold (e/Å³, 0 = none)", "float", 0.0, 0.0, 1.0, 0.001, 4),
+    ]
+
+    def _valence(self, frame):
+        from snow.electronic.volumetric import _atomic_numbers
+        choice = self["valence"]
+        if choice == _VALENCE_CHOICES[0]:
+            numbers = {v: k for k, v in _atomic_numbers().items()}
+            return np.array([numbers.get(e, 0) for e in frame.elements], float)
+        if choice == _VALENCE_CHOICES[2]:
+            return np.zeros(frame.n_atoms)
+        table = {}
+        for part in self["valences"].replace(",", " ").split():
+            el, _, value = part.partition(":")
+            table[el.strip()] = float(value)
+        missing = sorted(set(frame.elements.tolist()) - set(table))
+        if missing:
+            raise ValueError(f"Give the valence of {', '.join(missing)} (e.g. {missing[0]}:4)")
+        return np.array([table[e] for e in frame.elements], float)
+
+    def _periodic(self, frame, vol):
+        if self["periodic"] != "auto":
+            return (self["periodic"] == "yes",) * 3
+        if vol.periodic or frame.box is None:
+            return (True, True, True)
+        return tuple(bool(p) for p in frame.pbc)
+
+    def apply(self, frame, ctx):
+        import tempfile
+        from snow.electronic import bader
+        from snow.electronic.volumetric import read_volumetric, write_cube
+        vol = _volume(frame, self["volume"])
+        periodic = self._periodic(frame, vol)
+        reference = self["reference"]
+        key = ("bader", vol.data.shape, float(vol.data.sum()), np.asarray(frame.positions).tobytes(), reference,
+               os.path.getmtime(reference) if reference and os.path.exists(reference) else 0, self["method"],
+               periodic, self["vacuum"])
+        if key not in _TRAJ_CACHE:
+            ctx.progress(0.1)
+            use_program = self["method"] == "bader program" or (self["method"] == "auto" and
+                                                                bader.find_program("bader"))
+            if use_program:
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "density.cube")
+                    write_cube(path, vol, frame.elements, frame.positions)
+                    ref = None
+                    if reference:
+                        ref = os.path.join(tmp, "reference.cube")
+                        rv = next(iter(read_volumetric(reference).volumes.values()))
+                        write_cube(ref, vol.copy(rv.data), frame.elements, frame.positions)
+                    r = bader.bader_program(path, ref, workdir=tmp, vacuum=self["vacuum"] or None)
+                r["method"] = "bader program"
+            else:
+                ref = None
+                if reference:
+                    ref = next(iter(read_volumetric(reference).volumes.values())).data
+                r = bader.bader_python(vol.data, vol.origin, vol.steps, frame.positions, periodic, ref,
+                                       self["vacuum"])
+                r["method"] = "numpy near-grid"
+            _TRAJ_CACHE[key] = r
+        r = _TRAJ_CACHE[key]
+        pops = np.asarray(r["populations"], float)
+        valence = self._valence(frame)
+        out = frame.copy()
+        if self["valence"] != _VALENCE_CHOICES[2]:
+            out.properties["Bader charge"] = valence - pops
+        out.properties["Bader population"] = pops
+        out.properties["Bader volume"] = np.asarray(r["volumes"], float)
+        out.attributes["Bader: partition"] = r["method"]
+        out.attributes["Bader: electrons in the basins"] = float(pops.sum())
+        out.attributes["Bader: electrons in the density"] = vol.integral()
+        if r.get("n_maxima") is not None:
+            out.attributes["Bader: density maxima"] = int(r["n_maxima"])
+        if r.get("non_nuclear"):
+            ctx.warn(f"{r['non_nuclear']} density maxima farther than 1.6 Å from any atom (non-nuclear "
+                     "attractors), assigned to their nearest atom")
+        if r.get("vacuum_charge"):
+            out.attributes["Bader: vacuum electrons"] = float(r["vacuum_charge"])
+        if self["valence"] != _VALENCE_CHOICES[2]:
+            q = valence - pops
+            out.attributes["Bader: sum of the charges"] = float(q.sum())
+            for el in dict.fromkeys(frame.elements.tolist()):
+                out.attributes[f"Bader: mean charge of {el}"] = float(q[frame.elements == el].mean())
+            out.tables["Bader charges"] = DataTable("Bader charges", np.arange(frame.n_atoms, dtype=float),
+                                                    {"charge": q}, "Atom", "Charge (e)", "bar")
+        return out
+
+    def script(self):
+        return ["from snow.electronic.bader import bader_python",
+                "# _r = bader_python(volume.data, volume.origin, volume.steps, coords, (True, True, True))"]
+
+
+# Modifiers defined in other modules: imported here so that `import snow.gui.core.modifiers` (batch workers, saved
+# pipelines, exported notebooks) registers them all.
+import snow.gui.core.structure_map  # noqa: E402,F401

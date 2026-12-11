@@ -233,5 +233,5 @@ class MagnetismPage(QWidget):
                              + ("" if self.supports_charges else " This code takes no per-atom starting charges: "
                                 "only the total charge of the input is used."))
         t = theme.current()
-        self.notes.setText("<br>".join([f"<span style='color:#e0a030'>⚠ {w}</span>" for w in self.warnings_text]
+        self.notes.setText("<br>".join([f"<span style='color:{t.warning}'>⚠ {w}</span>" for w in self.warnings_text]
                                        + [f"<span style='color:{t.muted}'>{n}</span>" for n in self.notes_text]))

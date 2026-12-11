@@ -18,6 +18,23 @@ from snow.gui.core.povray import (FINISHES, MATERIALS, QUALITIES, add_legend, ad
                                   render_frame)
 
 
+# (group, [(name, width, height)]); height None: the width only, with the aspect ratio of the viewport
+SIZE_PRESETS = [
+    ("16:9", [("720p HD", 1280, 720), ("1080p Full HD", 1920, 1080), ("1440p QHD / 2K", 2560, 1440),
+              ("4K UHD", 3840, 2160), ("8K UHD", 7680, 4320)]),
+    ("Cinema", [("DCI 2K", 2048, 1080), ("DCI 4K", 4096, 2160), ("21:9 ultrawide", 2560, 1080)]),
+    ("4:3", [("XGA", 1024, 768), ("UXGA", 1600, 1200), ("QXGA", 2048, 1536)]),
+    ("3:2", [("6 MP", 3000, 2000)]),
+    ("1:1", [("Square 1080", 1080, 1080), ("Square 2048", 2048, 2048), ("Square 4096", 4096, 4096)]),
+    ("Portrait", [("9:16 1080 × 1920", 1080, 1920), ("4:5 1080 × 1350", 1080, 1350)]),
+    ("Print 300 dpi", [("A4 landscape", 3508, 2480), ("A4 portrait", 2480, 3508), ("A5 landscape", 2480, 1748),
+                       ("Letter landscape", 3300, 2550)]),
+    ("Journal 600 dpi", [("single column 8.5 cm", 2008, None), ("1.5 column 11.4 cm", 2693, None),
+                         ("double column 17.8 cm", 4205, None)]),
+    ("Slides", [("16:9 slide", 1920, 1080), ("half slide", 960, 1080), ("4:3 slide", 1440, 1080)]),
+]
+
+
 def tachyon_settings():
     """Tachyon effects chosen in the render dialog (also used by the movie export)."""
     store = QSettings("pySNOW", "snow-gui")
@@ -206,6 +223,17 @@ class PovRayDialog(QDialog):
         size.addWidget(QLabel("×"))
         size.addWidget(self.height)
         form.addRow("Size (px)", size)
+        self.size_preset = QComboBox()
+        self.size_preset.addItem("Custom", None)
+        for group, presets in SIZE_PRESETS:
+            self.size_preset.insertSeparator(self.size_preset.count())
+            for name, pw, ph in presets:
+                text = f"{group}: {name}  ({pw} × {ph})" if ph else f"{group}: {name}  ({pw} px wide)"
+                self.size_preset.addItem(text, (pw, ph))
+        self.size_preset.setToolTip("Standard image sizes; the widths of the journal figures keep the aspect ratio "
+                                    "of the viewport")
+        self.size_preset.activated.connect(self._preset_chosen)
+        form.addRow("Size preset", self.size_preset)
         self.keep_aspect = QCheckBox("Same aspect ratio as the viewport")
         self.keep_aspect.setChecked(True)
         self._aspect = w / h
@@ -366,6 +394,34 @@ class PovRayDialog(QDialog):
         else:
             self.status.setText(f"Using {self.exe}")
 
+    def _preset_chosen(self, index):
+        preset = self.size_preset.itemData(index)
+        if not preset:
+            return
+        pw, ph = preset
+        self.keep_aspect.blockSignals(True)
+        self.keep_aspect.setChecked(ph is None)
+        self.keep_aspect.blockSignals(False)
+        for box, value in ((self.width, pw), (self.height, ph)):
+            if value is not None:
+                box.blockSignals(True)
+                box.setValue(value)
+                box.blockSignals(False)
+        if ph is None:
+            self._width_changed(pw)
+        self._update_frame()
+
+    def _match_preset(self):
+        """Show the preset of the current size (the chosen one if several match), otherwise 'Custom'."""
+        w, h, keep = self.width.value(), self.height.value(), self.keep_aspect.isChecked()
+
+        def matches(i):
+            preset = self.size_preset.itemData(i)
+            return bool(preset) and preset[0] == w and (preset[1] == h if preset[1] else keep)
+
+        if not matches(self.size_preset.currentIndex()):
+            self.size_preset.setCurrentIndex(next((i for i in range(self.size_preset.count()) if matches(i)), 0))
+
     def _width_changed(self, w):
         if self.keep_aspect.isChecked():
             self.height.blockSignals(True)
@@ -469,6 +525,8 @@ class PovRayDialog(QDialog):
         self._update_frame()
 
     def _update_frame(self, *args):
+        if hasattr(self, "size_preset"):
+            self._match_preset()
         self.frame_preview.set_frame(self.width.value() / self.height.value(),
                                      f"{self.width.value()} × {self.height.value()}")
         bar = None

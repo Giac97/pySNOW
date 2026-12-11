@@ -83,6 +83,13 @@ COMPONENTS = {c.key: c for c in [
                          (f"{STDA_RAW}/.param_stda1.xtb", ".param_stda1.xtb", False),
                          (f"{STDA_RAW}/.param_stda2.xtb", ".param_stda2.xtb", False)]
               + [(f"{STDA_RAW}/.param_gbsa_{s}", f".param_gbsa_{s}", False) for s in STDA_SOLVENTS]),
+    Component("bader", "Bader charge analysis (Henkelman)", "Static bader program: grid-based Bader charges from "
+              "density cubes (better than the built-in numpy partition, which is used without it).",
+              downloads=[("https://theory.cm.utexas.edu/henkelman/code/bader/download/bader_lnx_64.tar.gz", "bader",
+                          True)], size="≈ 1 MB", licence="GPL", platforms=("linux",)),
+    Component("pymbar", "pymbar (REGC phase diagrams)", "Multistate Bennett acceptance ratio: reweighting of the "
+              "replica-exchange GCMC samples into smooth surface phase diagrams.", ["pymbar"], modules=["pymbar"],
+              size="≈ 20 MB", licence="MIT", used_by=["python"]),
     Component("larch", "xraylarch (EXAFS)", "X-ray absorption analysis with FEFF 6/8 (EXAFS of structures and MD "
               "trajectories).", ["xraylarch"], modules=["larch"], size="≈ 300 MB", licence="BSD / MIT",
               used_by=["python"]),
@@ -257,6 +264,13 @@ def download_component(key, log=print, timeout=300):
         request = urllib.request.Request(url, headers={"User-Agent": "pySNOW"})
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = response.read()
+        if url.endswith((".tar.gz", ".tgz")):          # the file `name` inside an archive
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+                member = next((m for m in tar.getmembers() if m.isfile() and os.path.basename(m.name) == name),
+                              None)
+                if member is None:
+                    raise RuntimeError(f"{name} not found in {url}")
+                data = tar.extractfile(member).read()
         path = os.path.join(target, name)
         with open(path + ".part", "wb") as f:
             f.write(data)

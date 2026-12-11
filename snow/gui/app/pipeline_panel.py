@@ -299,9 +299,9 @@ class PipelinePanel(QWidget):
                 (" (cached result)" if status.cached else "")
             if status.warnings:
                 tip += "\n\nWarnings:\n" + "\n".join("• " + w for w in status.warnings)
-                badge = (f"⚠ {len(status.warnings)}  {seconds}", "#e0a020")
+                badge = (f"⚠ {len(status.warnings)}  {seconds}", t.warning)
             else:
-                badge = (seconds, "#e0a020" if status.seconds > 1 else t.muted)
+                badge = (seconds, t.warning if status.seconds > 1 else t.muted)
             item.setToolTip(tip)
         else:
             item.setIcon(icons.icon("warning", color=t.danger))
@@ -340,7 +340,7 @@ class PipelinePanel(QWidget):
         self.list.blockSignals(False)
         if self.current_index() == i:
             self.status_label.setText("Computing…" if fraction <= 0 else f"Computing… {100 * fraction:.0f} %")
-            self.status_label.setStyleSheet(f"color: {theme.current().accent};")
+            theme.set_status(self.status_label, "accent")
 
     def set_source_info(self, text):
         self.source_info = text
@@ -435,17 +435,16 @@ class PipelinePanel(QWidget):
         i = self.current_index()
         if i < 0:
             self.status_label.setText(self.source_info)
-            self.status_label.setStyleSheet("")
+            theme.set_status(self.status_label)
             return
         status = self.statuses[i] if i < len(self.statuses) else None
-        t = theme.current()
         if status is None:
             self.status_label.setText("")
         elif not status.ok:
             message = status.message if len(status.message) <= 160 else status.message[:160] + "…"
             self.status_label.setText(f"⚠ {message}")
             self.status_label.setToolTip(status.message)
-            self.status_label.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.status_label, "danger")
         else:
             text = f"✓ {status.message} — {format_seconds(status.seconds)}" + (" (cached)" if status.cached else "")
             if status.warnings:
@@ -454,4 +453,4 @@ class PipelinePanel(QWidget):
                     text += f"\n… {len(status.warnings) - 4} more"
             self.status_label.setText(text)
             self.status_label.setToolTip("\n".join(status.warnings))
-            self.status_label.setStyleSheet(f"color: {'#e0a020' if status.warnings else t.success};")
+            theme.set_status(self.status_label, "warning" if status.warnings else "success")

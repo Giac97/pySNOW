@@ -522,3 +522,24 @@
   executable stack, and the conda-forge build of mctc-lib still does. The processes started by pySNOW (runs, workflow
   drivers, interpreter checks) get `GLIBC_TUNABLES=glibc.rtld.execstack=2`, which restores the previous behaviour for
   them only, and the generated scripts that use tblite restart themselves with it when run by hand.
+
+# 11/12/2026
+
+## Graphical interface: appearance and accessibility
+- Text colors are checked against WCAG 2 contrast. Secondary text, errors, warnings and success messages are
+  adjusted, keeping their hue, until they reach 4.5:1 on the window, panel and input backgrounds. Before this,
+  most presets fell short: for example, success green on the light theme was 3.0:1 and the warning amber was
+  2.0:1. The adjustment also applies to custom themes, and the stored colors are not changed.
+- The accent fill behind selected items, menu entries and default buttons is darkened or lightened until its text
+  is readable (white on the dark theme's blue went from 3.2:1 to 4.7:1). The accent used as text or as a focus
+  ring is checked against the panels.
+- Themes have a new `warning` role, also editable in the theme dialog. It replaces the amber that was hard-coded
+  in about 30 places.
+- Keyboard focus is now visible on push and tool buttons, lists, trees, tables, tabs, text editors and slider
+  handles. Hover now lifts the background and no longer looks the same as focus. Pressed, checked and disabled
+  states are styled for every control, including disabled inputs and menu items.
+- Group boxes, text editors and logs, vertical sliders, tree items and splitter handles are now themed. Before,
+  they fell back to the platform style.
+- Status messages in dialogs use `theme.set_status(widget, "danger" | "warning" | "success" | "muted" |
+  "accent")`, which replaces inline style sheets. Their colors now follow theme changes; inline style sheets kept
+  the colors of the theme that was active when the message was shown.

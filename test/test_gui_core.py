@@ -98,6 +98,9 @@ def test_every_modifier_runs(name):
     if REGISTRY[name].category == "Porous":   # frameworks need a periodic cell (tested in test_porous.py)
         assert not statuses[-1].ok and "periodic" in statuses[-1].message
         return
+    if name == "StructureMapLabels":   # needs a labels file written by the structure map panel
+        assert not statuses[-1].ok and "Labels file" in statuses[-1].message
+        return
     if REGISTRY[name].category == "Electronic":   # need volumetric data (tested in test_electronic.py)
         assert not statuses[-1].ok and "volumetric" in statuses[-1].message
         return

@@ -31,6 +31,8 @@ def _spin(lo, hi, value, step, decimals, suffix=""):
 
 
 class ConvergenceDialog(QEInputDialog):
+    single_pw_run = False
+
     def __init__(self, frame, directory, parent=None):
         self._scan_ready = False
         super().__init__(frame, directory, parent)
@@ -111,7 +113,7 @@ class ConvergenceDialog(QEInputDialog):
             files, steps = self.scan_files()
         except Exception as err:
             self.error.setText(f"⚠ {err}")
-            self.error.setStyleSheet(f"color: {theme.current().danger};")
+            theme.set_status(self.error, "danger")
             return
         self.text.setPlainText("\n".join(f"! ===== {n} =====\n{t}" for n, t in files.items()))
         self.sc_info.setText(f"{len(steps)} scf runs: " + ", ".join(s["label"] for s in steps))
@@ -130,7 +132,6 @@ class ConvergenceDialog(QEInputDialog):
         from snow.gui.core.qe_output import read_pw_output
         from snow.gui.core.runners import STOP_FILE, LiveOutput, with_mpi
         self._changed()
-        t = theme.current()
         try:
             files, steps = self.scan_files(absolute=True)
             exe = self.exec_page.validated()
@@ -138,7 +139,7 @@ class ConvergenceDialog(QEInputDialog):
                                  self.exec_page.threads.value())
         except Exception as err:
             self.error.setText(f"⚠ {err}")
-            self.error.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.error, "danger")
             return
         if not self._fetch_missing():
             return

@@ -3,6 +3,7 @@ IR spectrum and thermochemistry, phonon bands and DOS, adsorption energies, NEB 
 electronic properties (charges, Fukui indices, bond orders, orbitals, UV/Vis) and ML training sets."""
 
 import os
+import re
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal
@@ -20,7 +21,7 @@ class _Item(QTableWidgetItem):
         a, b = self.data(Qt.UserRole), other.data(Qt.UserRole)
         if a is not None and b is not None:
             return a < b
-        return super().__lt__(other)
+        return self.text() < other.text()      # (QTableWidgetItem.__lt__ would call this method again)
 
 
 def _item(value, fmt="{:.4f}"):
@@ -91,6 +92,24 @@ def _figure_widget(width=5, height=3.2):
     canvas = FigureCanvasQTAgg(fig)
     canvas.setMinimumHeight(int(90 * height))
     return fig, canvas
+
+
+def ask_save_figure(parent, fig, default_path, dpi=200, **savefig_kwargs):
+    """Ask for an image file (PNG, PDF or SVG; `default_path` proposed) and save the matplotlib figure there."""
+    out, _ = QFileDialog.getSaveFileName(parent, "Save figure", default_path, "Images (*.png *.pdf *.svg)")
+    if out:
+        fig.savefig(out, dpi=dpi, **savefig_kwargs)
+
+
+def _spin(lo, hi, value, step, decimals=2, suffix=""):
+    w = QDoubleSpinBox()
+    w.setRange(lo, hi)
+    w.setDecimals(decimals)
+    w.setSingleStep(step)
+    w.setValue(value)
+    if suffix:
+        w.setSuffix(suffix)
+    return w
 
 
 def _style_axes(ax):
@@ -725,36 +744,90 @@ class ElectronicResultsPanel(QWidget):
             tabs.addTab(QLabel("No DOS or bands were computed (see the step outputs)."), "Results")
 
 
+def _regc_panel(window, data, path):
+    from snow.gui.app.regc_panel import RegcPanel
+    return RegcPanel(window, data, path)
+
+
+def _qe_task_panel(window, data, path):
+    from snow.gui.app.qe_task_panel import QETaskPanel
+    return QETaskPanel(window, data, path)
+
+
+def _qe_task_title(data):
+    from snow.gui.app.qe_task_panel import QETaskPanel
+    return QETaskPanel.title(data)
+
+
 def results_panel(window, path):
     """(title, panel) for a results JSON file written by a pySNOW script."""
     from snow.gui.core.ase_tasks import load_results
     data = load_results(path)
     kind = data["pysnow_results"]
-    if kind == "vibrations":
-        return "Vibrations", VibrationsPanel(window, data, path)
-    if kind == "phonons":
-        return "Phonons", PhononsPanel(data, path)
-    if kind == "adsorption":
-        return "Adsorption", AdsorptionPanel(window, data, path)
-    if kind == "neb":
-        return "NEB", NebPanel(window, data, path)
-    if kind == "isotherm":
-        return "Isotherm", IsothermPanel(window, data, path)
-    if kind == "eos":
-        return "Stability", StabilityPanel(window, data, path)
-    if kind == "convergence":
-        return "Convergence", ConvergencePanel(window, data, path)
-    if kind == "electronic":
-        return "Electronic structure", ElectronicResultsPanel(window, data, path)
-    if kind == "xtb_properties":
-        return "xTB properties", XtbPropertiesPanel(window, data, path)
-    if kind == "dataset":
-        return "ML dataset", DatasetPanel(window, data, path)
-    if kind == "exafs":
-        return "EXAFS", ExafsPanel(window, data, path)
-    if kind == "xps":
-        return "XPS", XpsPanel(window, data, path)
-    raise ValueError(f"Unknown results '{kind}'")
+    if isinstance(kind, str) and kind in PANELS:
+        title, factory = PANELS[kind]
+
+        def make_panel(window, data, path):
+            return (title(data) if callable(title) else title), factory(window, data, path)
+    else:
+        # other kinds: a module snow/gui/app/results_<kind>.py with make_panel(window, data, path) -> (title, widget)
+        import importlib
+        make_panel = None
+        if re.fullmatch(r"[a-z0-9_]+", str(kind)):
+            try:
+                make_panel = importlib.import_module(f"snow.gui.app.results_{kind}").make_panel
+            except ModuleNotFoundError as err:
+                if err.name != f"snow.gui.app.results_{kind}":
+                    raise
+        if make_panel is None:
+            raise ValueError(f"Unknown results '{kind}'")
+    try:
+        return make_panel(window, data, path)
+    except (OSError, KeyError, ValueError) as err:
+        if any(not st.get("ok", True) for st in data.get("steps", [])):     # a failed step: say which
+            return "Run failed", FailedRunPanel(data, path, err)
+        raise
+
+
+def qe_error(output_path):
+    """The error message of a Quantum ESPRESSO output (between the %%%% lines), or ''."""
+    try:
+        with open(output_path, errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return ""
+    m = re.search(r"%{20,}\s*\n(.*?)\n\s*%{20,}", text, re.S)
+    return " ".join(m.group(1).split()) if m else ""
+
+
+class FailedRunPanel(QWidget):
+    """Results of a workflow whose steps did not all succeed: the steps, the error of the failed one and what is
+    missing, instead of a traceback."""
+
+    def __init__(self, data, path, err=None, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        heading = QLabel(f"{data.get('task') or data.get('pysnow_results')}: the run did not finish")
+        heading.setProperty("heading", True)
+        layout.addWidget(heading)
+        directory = data.get("directory") or os.path.dirname(path)
+        lines = []
+        for st in data.get("steps", []):
+            line = f"{'✓' if st.get('ok') else '✗'} {st.get('name')} ({st.get('seconds', 0):.0f} s)"
+            if not st.get("ok"):
+                out = os.path.join(directory, st.get("output", ""))
+                message = qe_error(out)
+                line += f": {message or 'see ' + os.path.basename(out)}"
+            lines.append(line)
+        text = QLabel("\n".join(lines) + (f"\n\nNo results to show ({err})." if err else ""))
+        text.setWordWrap(True)
+        text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(text)
+        hint = QLabel(f"Run folder: {directory}")
+        hint.setProperty("muted", True)
+        hint.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(hint)
+        layout.addStretch(1)
 
 
 class MeltingPanel(QScrollArea):
@@ -869,46 +942,8 @@ class XtbPropertiesPanel(QWidget):
             tabs.addTab(canvas, "Orbitals")
         uv = r.get("uvvis")
         if uv:
-            page = QWidget()
-            pl = QVBoxLayout(page)
-            self.uv_fig, canvas = _figure_widget(5, 3)
-            pl.addWidget(canvas, 1)
-            row = QHBoxLayout()
-            self.uv_width = QDoubleSpinBox()
-            self.uv_width.setRange(0.02, 2.0)
-            self.uv_width.setSingleStep(0.05)
-            self.uv_width.setValue(0.3)
-            self.uv_width.setSuffix(" eV")
-            self.uv_width.setToolTip("Gaussian broadening (FWHM)")
-            self.uv_axis = QComboBox()
-            self.uv_axis.addItems(["Wavelength (nm)", "Energy (eV)"])
-            rotatory = uv.get("rotatory_strengths")
-            self.has_ecd = bool(rotatory) and max(abs(x) for x in rotatory) > 1e-3
-            self.uv_kind = QComboBox()
-            self.uv_kind.addItems(["UV/Vis + ECD", "UV/Vis", "ECD"] if self.has_ecd else ["UV/Vis"])
-            self.uv_kind.setToolTip("ECD: electronic circular dichroism of chiral molecules (rotatory strengths, "
-                                    "velocity gauge)" if self.has_ecd else "No ECD: the molecule is not chiral (all "
-                                    "rotatory strengths vanish)")
-            self.mirror = QCheckBox("Other enantiomer")
-            self.mirror.setToolTip("The mirror image has the opposite rotatory strengths: ECD × −1")
-            self.mirror.setVisible(self.has_ecd)
-            for w in (QLabel("Show"), self.uv_kind, QLabel("Width"), self.uv_width, QLabel("Axis"), self.uv_axis,
-                      self.mirror):
-                row.addWidget(w)
-            row.addStretch(1)
-            pl.addLayout(row)
-            for signal in (self.uv_width.valueChanged, self.uv_axis.currentTextChanged,
-                           self.uv_kind.currentTextChanged, self.mirror.toggled):
-                signal.connect(self._plot_uv)
-            columns = ["State", "Energy (eV)", "λ (nm)", "Oscillator strength"]
-            values = [uv["energies_eV"], uv["wavelengths_nm"], uv["f_osc"]]
-            if rotatory:
-                columns.append("R (10⁻⁴⁰ cgs)")
-                values.append(rotatory)
-            rows = [[k + 1] + list(v) for k, v in enumerate(zip(*values))]
-            pl.addWidget(_table(columns, rows, ["{:.0f}", "{:.3f}", "{:.1f}", "{:.4f}", "{:.3f}"]), 1)
-            tabs.addTab(page, "UV/Vis · ECD" if self.has_ecd else "UV/Vis")
-            self._plot_uv()
+            self.spectra = ExcitationSpectraWidget(uv, "sTDA-xTB", path, window=window)
+            tabs.addTab(self.spectra, "UV/Vis · ECD" if self.spectra.has_ecd else "UV/Vis")
         buttons = QHBoxLayout()
         buttons.addWidget(QLabel("Color the atoms by"))
         self.color_by = QComboBox()
@@ -965,47 +1000,456 @@ class XtbPropertiesPanel(QWidget):
         ax.set_title("Occupied (blue) and virtual orbitals")
         _style_axes(ax)
 
-    def _plot_uv(self, *args):
-        from snow.gui.core.xtb_tasks import ecd_spectrum, uv_spectrum
-        uv = self.results["uvvis"]
-        fig = self.uv_fig
+
+class ExcitationSpectraWidget(QWidget):
+    """UV/Vis absorption and ECD of a 'uvvis' block (excitation energies, oscillator and rotatory strengths) from
+    sTDA-xTB or LR-TDDFT: broadened spectra with sticks, table of the transitions, export with a choice of units."""
+
+    def __init__(self, uv, method, path, parent=None, window=None):
+        super().__init__(parent)
+        from snow.gui.core.xtb_tasks import ABS_UNITS, ECD_UNITS, X_UNITS
+        self.uv, self.method, self.path, self.window = uv, method, path, window
+        pl = QVBoxLayout(self)
+        self.fig, canvas = _figure_widget(5, 3)
+        pl.addWidget(canvas, 1)
+        row = QHBoxLayout()
+        self.width = QDoubleSpinBox()
+        self.width.setRange(0.02, 2.0)
+        self.width.setSingleStep(0.05)
+        self.width.setValue(0.3)
+        self.width.setSuffix(" eV")
+        self.width.setToolTip("Gaussian broadening (FWHM)")
+        self.axis = QComboBox()
+        self.axis.addItems(list(X_UNITS))
+        self.abs_unit = QComboBox()
+        self.abs_unit.addItems(list(ABS_UNITS))
+        self.abs_unit.setToolTip("Absorption: molar absorption coefficient, cross section per molecule, oscillator "
+                                 "strength per eV or normalized")
+        self.ecd_unit = QComboBox()
+        self.ecd_unit.addItems(list(ECD_UNITS))
+        self.ecd_unit.setToolTip("ECD: Δε, molar ellipticity [θ] = 3298.2 Δε or normalized")
+        self.continuous = bool(uv.get("continuous"))         # real-time TDDFT: spectra, no transitions
+        rotatory = uv.get("R_per_eV") if self.continuous else uv.get("rotatory_strengths")
+        self.has_ecd = bool(rotatory) and max(abs(x) for x in rotatory) > 1e-6
+        if self.continuous:
+            from snow.gui.core.xtb_tasks import stored_fwhm
+            minimum = round(stored_fwhm(uv) + 0.005, 2)
+            self.width.setMinimum(minimum)
+            self.width.setValue(max(minimum, 0.3))
+            self.width.setToolTip(f"Gaussian broadening (FWHM); the run already broadened by {minimum:.2f} eV")
+        self.kind = QComboBox()
+        self.kind.addItems(["UV/Vis + ECD", "UV/Vis", "ECD"] if self.has_ecd else ["UV/Vis"])
+        self.kind.setToolTip("ECD: electronic circular dichroism of chiral molecules (rotatory strengths, "
+                             "velocity gauge)" if self.has_ecd else "No ECD: the molecule is not chiral (all "
+                             "rotatory strengths vanish)")
+        self.mirror = QCheckBox("Other enantiomer")
+        self.mirror.setToolTip("The mirror image has the opposite rotatory strengths: ECD × −1")
+        self.mirror.setVisible(self.has_ecd)
+        self.ecd_unit.setVisible(self.has_ecd)
+        export = QPushButton(icons.icon("save"), "Export…")
+        export.setToolTip("Broadened spectra in the units shown (CSV or text) and the transitions in "
+                          "<name>_transitions")
+        export.clicked.connect(self.export)
+        figure = QPushButton(icons.icon("save"), "Figure…")
+        figure.clicked.connect(self.save_figure)
+        for w in (QLabel("Show"), self.kind, QLabel("Width"), self.width, QLabel("Axis"), self.axis, self.abs_unit,
+                  self.ecd_unit, self.mirror):
+            row.addWidget(w)
+        row.addStretch(1)
+        row.addWidget(export)
+        row.addWidget(figure)
+        pl.addLayout(row)
+        for signal in (self.width.valueChanged, self.axis.currentTextChanged, self.kind.currentTextChanged,
+                       self.mirror.toggled, self.abs_unit.currentTextChanged, self.ecd_unit.currentTextChanged):
+            signal.connect(self.plot)
+        if self.continuous:
+            note = QLabel(f"Real-time propagation: the spectrum comes from the Fourier transform of the "
+                          f"time-dependent dipole{' and magnetic' if self.has_ecd else ''} moment (no discrete "
+                          "transitions). Features narrower than about 4.1 eV·fs / propagation time are not "
+                          "resolved.")
+            note.setWordWrap(True)
+            note.setProperty("muted", True)
+            pl.addWidget(note)
+        else:
+            columns = ["State", "Energy (eV)", "λ (nm)", "Oscillator strength"]
+            values = [uv["energies_eV"], uv["wavelengths_nm"], uv["f_osc"]]
+            formats = ["{:.0f}", "{:.3f}", "{:.1f}", "{:.4f}"]
+            if rotatory:
+                columns.append("R (10⁻⁴⁰ cgs)")
+                values.append(rotatory)
+                formats.append("{:.3f}")
+            rows = [[k + 1] + list(v) for k, v in enumerate(zip(*values))]
+            transitions = uv.get("transitions") or []
+            analysis = {a["state"]: a for a in uv.get("analysis") or []}
+            if transitions:
+                columns.append("Main transitions")
+                formats.append(None)
+                for k, row in enumerate(rows):
+                    pairs = transitions[k] if k < len(transitions) else []
+                    row.append(", ".join(f"{lab} {w:.0f} %" for lab, w in pairs if w >= 5))
+            if analysis:
+                columns += ["d_CT (Å)", "Overlap"]
+                formats += [None, None]
+                for k, row in enumerate(rows):
+                    a = analysis.get(k + 1)
+                    row += [f"{a['d_ct']:.2f}" if a else "", f"{a['overlap']:.2f}" if a else ""]
+            self.table = _table(columns, rows, formats)
+            pl.addWidget(self.table, 1)
+            if analysis:
+                buttons = QHBoxLayout()
+                self.density_buttons = []
+                for name, text, tip in (("hole", "Hole", "Where the electron leaves (occupied orbitals)"),
+                                        ("electron", "Electron", "Where the electron goes (empty orbitals)"),
+                                        ("difference", "Electron − hole", "Density change on excitation")):
+                    b = QPushButton(icons.icon("atom"), text)
+                    b.setToolTip(tip + " of the selected state, as an isosurface")
+                    b.clicked.connect(lambda _=False, n=name: self._show_density(n))
+                    buttons.addWidget(b)
+                    self.density_buttons.append(b)
+                hint = QLabel("d_CT: distance between the hole and electron centroids (charge transfer if ≳ 2 Å); "
+                              "overlap: 1 local, 0 complete charge transfer.")
+                hint.setWordWrap(True)
+                hint.setProperty("muted", True)
+                buttons.addWidget(hint, 1)
+                pl.addLayout(buttons)
+                self.table.currentCellChanged.connect(lambda *a: self._density_buttons())
+                self._density_buttons()
+        self.plot()
+
+    def _selected_analysis(self):
+        row = self.table.currentRow() if hasattr(self, "table") else -1
+        state = int(self.table.item(row, 0).text()) if row >= 0 else 1
+        return next((a for a in self.uv.get("analysis") or [] if a["state"] == state), None)
+
+    def _density_buttons(self):
+        a = self._selected_analysis()
+        for b in getattr(self, "density_buttons", []):
+            b.setEnabled(a is not None and self.window is not None)
+
+    def _show_density(self, name):
+        a = self._selected_analysis()
+        if a is None or self.window is None or not a.get(name):
+            return
+        path = os.path.join(os.path.dirname(self.path), a[name])
+        if self.window.open_file(path):
+            try:
+                self.window.add_modifier_by_name("VolumeIsosurface")
+            except Exception:
+                pass
+
+    def options(self):
+        from snow.gui.core.xtb_tasks import X_UNITS
+        return {"width_ev": self.width.value(), "x_unit": X_UNITS[self.axis.currentText()],
+                "abs_unit": self.abs_unit.currentText(), "ecd_unit": self.ecd_unit.currentText(),
+                "mirror": self.mirror.isChecked()}
+
+    def plot(self, *args):
+        from snow.gui.core.xtb_tasks import energy_to, excitation_spectra
+        uv, fig = self.uv, self.fig
         fig.clear()
-        kind = self.uv_kind.currentText()
-        panels = [k for k in ("UV/Vis", "ECD") if k in kind]
+        panels = [k for k in ("UV/Vis", "ECD") if k in self.kind.currentText()]
         axes = fig.subplots(len(panels), 1, sharex=True, squeeze=False)[:, 0]
-        e = np.asarray(uv["energies_eV"], float)
-        width = self.uv_width.value()
-        margin = max(0.5, 3 * width)                 # the bands and their tails, not an empty baseline
-        grid = np.linspace(max(0.5, e.min() - margin), e.max() + margin, 1500)
+        options = self.options()
+        x, absorption, ecd = excitation_spectra(uv, **options)
+        sticks = None if self.continuous else energy_to(options["x_unit"], uv["energies_eV"])
         accent = theme.current().accent
-        nm = self.uv_axis.currentText().startswith("Wavelength")
-        x, sticks = (1239.84198 / grid, 1239.84198 / e) if nm else (grid, e)
         for ax, panel in zip(axes, panels):
+            if self.continuous:
+                ax.plot(x, absorption if panel == "UV/Vis" else ecd, color=accent)
+                ax.set_ylabel(options["abs_unit"] if panel == "UV/Vis" else options["ecd_unit"])
+                if panel == "ECD":
+                    ax.axhline(0, color=theme.current().muted, lw=0.6)
+                    lim = np.abs(ax.get_ylim()).max()
+                    ax.set_ylim(-lim, lim)
+                _style_axes(ax)
+                continue
             twin = ax.twinx()
             if panel == "UV/Vis":
                 f = np.asarray(uv["f_osc"], float)
-                ax.plot(x, uv_spectrum(e, f, grid, width), color=accent)
+                ax.plot(x, absorption, color=accent)
                 twin.vlines(sticks, 0, f, color="#e0a030", lw=1.0)
                 twin.set_ylim(0, max(f.max() * 1.15, 1e-3))
                 twin.set_ylabel("f")
-                ax.set_ylabel("ε (L mol⁻¹ cm⁻¹)")
+                ax.set_ylabel(options["abs_unit"])
             else:
-                r = np.asarray(uv["rotatory_strengths"], float) * (-1 if self.mirror.isChecked() else 1)
-                ax.plot(x, ecd_spectrum(e, r, grid, width), color=accent)
+                r = np.asarray(uv["rotatory_strengths"], float) * (-1 if options["mirror"] else 1)
+                ax.plot(x, ecd, color=accent)
                 ax.axhline(0, color=theme.current().muted, lw=0.6)
                 twin.vlines(sticks, 0, r, color="#e0a030", lw=1.0)
                 limit = max(np.abs(r).max() * 1.15, 1e-3)
                 twin.set_ylim(-limit, limit)
                 twin.set_ylabel("R (10⁻⁴⁰ cgs)")
-                ax.set_ylabel("Δε (L mol⁻¹ cm⁻¹)")
+                ax.set_ylabel(options["ecd_unit"])
                 lim = np.abs(ax.get_ylim()).max()
                 ax.set_ylim(-lim, lim)              # zero of the curve and of the sticks aligned
             for a in (ax, twin):
                 _style_axes(a)
-        axes[-1].set_xlabel("Wavelength (nm)" if nm else "Energy (eV)")
+        axes[-1].set_xlabel(self.axis.currentText())
         axes[0].set_title(" and ".join({"UV/Vis": "UV/Vis absorption", "ECD": "ECD"}[p] for p in panels)
-                          + " (sTDA-xTB)")
+                          + f" ({self.method})")
         fig.canvas.draw_idle()
+
+    def export(self):
+        from snow.gui.core.xtb_tasks import export_spectra
+        out, _ = QFileDialog.getSaveFileName(self, "Export spectra", os.path.join(os.path.dirname(self.path),
+                                                                                  "spectra.csv"),
+                                             "CSV (*.csv);;Text (*.dat *.txt)")
+        if out:
+            export_spectra(out, self.uv, self.method, **self.options())
+
+    def save_figure(self):
+        out, _ = QFileDialog.getSaveFileName(self, "Save figure", os.path.join(os.path.dirname(self.path),
+                                                                               "spectra.png"),
+                                             "Images (*.png *.svg *.pdf)")
+        if out:
+            self.fig.savefig(out, dpi=300, bbox_inches="tight")
+
+
+class UvVisPanel(QWidget):
+    """UV/Vis absorption and ECD of an LR-TDDFT run (uvvis.json)."""
+
+    def __init__(self, window, results, path, parent=None):
+        super().__init__(parent)
+        self.window, self.results, self.path = window, results, path
+        r = results
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        heading = QLabel(f"UV/Vis and ECD spectra ({r.get('method', 'TDDFPT')})")
+        heading.setProperty("heading", True)
+        layout.addWidget(heading)
+        uv = r["uvvis"]
+        e = uv["energies_eV"]
+        if r.get("task") == "optics":            # Quantum ESPRESSO TDDFPT (snow.electronic.qe_tasks)
+            st = r.get("settings", {})
+            text = (f"Quantum ESPRESSO {st.get('method', 'TDDFPT')}: "
+                    + (f"{len(e)} excitations" if not uv.get("continuous") else
+                       f"Liouville-Lanczos spectrum ({st.get('itermax')} iterations, extrapolated)")
+                    + f"; broadening {st.get('broadening', 0):g} eV in the run.")
+        elif uv.get("continuous"):
+            text = (f"Real-time propagation: {r['total_fs']:g} fs per kick ({', '.join(uv['directions'])}), "
+                    f"time step {r['dt_as']:g} as, LCAO {r['basis']} basis, grid h = {r['h']:g} Å, charge "
+                    f"{r['charge']:+d}.")
+        else:
+            text = (f"{len(e)} excited states" + (f" from {min(e):.2f} to {max(e):.2f} eV" if e else "")
+                    + f"; Kohn-Sham transitions up to {r['energy_range_eV']:g} eV, grid h = {r['h']:g} Å, "
+                    f"charge {r['charge']:+d}.")
+        summary = QLabel(text + " Semilocal functionals underestimate charge-transfer and Rydberg excitations.")
+        summary.setWordWrap(True)
+        summary.setProperty("muted", True)
+        layout.addWidget(summary)
+        label = ("TDDFPT (QE)" if r.get("task") == "optics" else
+                 f"{'RT' if uv.get('continuous') else 'LR'}-TDDFT {r.get('xc', '')}")
+        self.spectra = ExcitationSpectraWidget(uv, label, path, window=window)
+        layout.addWidget(self.spectra, 1)
+
+
+class ExcitedStatePanel(QWidget):
+    """Excited-state relaxation (ΔSCF): energy diagram of the four points (ground and excited state at both
+    geometries), absorption, emission, Stokes shift, reorganization energies, geometry changes."""
+
+    def __init__(self, window, results, path, parent=None):
+        super().__init__(parent)
+        self.window, self.results, self.path = window, results, path
+        r = results
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        hole = f"HOMO−{r['hole']}" if r["hole"] else "HOMO"
+        particle = f"LUMO+{r['particle']}" if r["particle"] else "LUMO"
+        transition = f"{hole} → {particle}"
+        heading = QLabel(f"Excited state: {r['state']} ({transition}, GPAW ΔSCF {r['xc']})")
+        heading.setProperty("heading", True)
+        layout.addWidget(heading)
+        nm = lambda e: f"{1239.84198 / e:.1f} nm" if e > 0 else "—"          # noqa: E731
+        rows = [["Vertical absorption", r["absorption_eV"], nm(r["absorption_eV"])],
+                ["Vertical emission", r["emission_eV"], nm(r["emission_eV"])],
+                ["Adiabatic (0-0, no zero-point)", r["adiabatic_eV"], nm(r["adiabatic_eV"])],
+                ["Stokes shift", r["stokes_shift_eV"], f"{r['stokes_shift_eV'] * 8065.54:.0f} cm⁻¹"],
+                ["Reorganization, ground state", r["reorganization_ground_eV"], ""],
+                ["Reorganization, excited state", r["reorganization_excited_eV"], ""]]
+        body = QHBoxLayout()
+        body.addWidget(_table(["Quantity", "eV", ""], rows, [None, "{:.4f}", None]), 1)
+        self.fig, canvas = _figure_widget(4, 3.2)
+        self._diagram()
+        body.addWidget(canvas, 1)
+        layout.addLayout(body, 1)
+        g0 = np.asarray(r["ground_positions"], float)
+        g1 = np.asarray(r["excited_positions"], float)
+        changes = self._bond_changes(g0, g1)
+        if changes:
+            layout.addWidget(QLabel("Largest bond length changes on excitation:"))
+            layout.addWidget(_table(["Bond", "Ground (Å)", "Excited (Å)", "Δ (Å)"], changes,
+                                    [None, "{:.3f}", "{:.3f}", "{:+.3f}"]), 1)
+        row = QHBoxLayout()
+        show = QPushButton(icons.icon("atom"), "Show both geometries")
+        show.setToolTip("Two frames: the ground-state and the excited-state minimum")
+        show.clicked.connect(self._show)
+        row.addWidget(show)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+    def _diagram(self):
+        r = self.results
+        e0 = r["e_ground_at_ground"]
+        levels = {"S0 @ S0": 0.0, "S0 @ S*": r["e_ground_at_excited"] - e0,
+                  "S* @ S0": r["e_excited_at_ground"] - e0, "S* @ S*": r["e_excited_at_excited"] - e0}
+        ax = self.fig.add_subplot(111)
+        t = theme.current()
+        xs = {"S0 @ S0": 0, "S* @ S0": 0, "S0 @ S*": 1, "S* @ S*": 1}
+        for name, e in levels.items():
+            x = xs[name]
+            ax.hlines(e, x - 0.3, x + 0.3, color=t.accent if "S*" in name.split(" @ ")[0] else t.text, lw=2)
+            ax.text(x + 0.33, e, name, va="center", fontsize=7, color=t.text)
+        ax.annotate("", xy=(-0.1, levels["S* @ S0"]), xytext=(-0.1, 0),
+                    arrowprops={"arrowstyle": "->", "color": "#4c9be8"})
+        ax.annotate("", xy=(1.1, levels["S0 @ S*"]), xytext=(1.1, levels["S* @ S*"]),
+                    arrowprops={"arrowstyle": "->", "color": "#e45f9c"})
+        ax.text(-0.15, levels["S* @ S0"] / 2, f"abs\n{r['absorption_eV']:.2f}", ha="right", fontsize=7,
+                color="#4c9be8")
+        ax.text(1.15, (levels["S0 @ S*"] + levels["S* @ S*"]) / 2, f"em\n{r['emission_eV']:.2f}", fontsize=7,
+                color="#e45f9c")
+        ax.set_xticks([0, 1])
+        ax.set_xticklabels(["ground-state\ngeometry", "excited-state\ngeometry"], fontsize=7)
+        ax.set_xlim(-0.8, 1.9)
+        ax.set_ylabel("E − E(S0 minimum) (eV)")
+        _style_axes(ax)
+
+    def _bond_changes(self, g0, g1, cutoff=1.9, n=8):
+        el = self.results["elements"]
+        out = []
+        for i in range(len(g0)):
+            for j in range(i + 1, len(g0)):
+                d0, d1 = np.linalg.norm(g0[i] - g0[j]), np.linalg.norm(g1[i] - g1[j])
+                if min(d0, d1) < cutoff:
+                    out.append([f"{el[i]}{i}–{el[j]}{j}", d0, d1, d1 - d0])
+        return sorted(out, key=lambda r: -abs(r[3]))[:n]
+
+    def _show(self):
+        from snow.gui.core.frame import Frame
+        from snow.gui.core.io import MemorySource
+        r = self.results
+        frames = []
+        for key, energy, name in (("ground_positions", r["e_ground_at_ground"], "ground state"),
+                                  ("excited_positions", r["e_excited_at_excited"], "excited state")):
+            f = Frame(np.array(r["elements"]), np.asarray(r[key], float))
+            f.attributes["Energy (eV)"] = energy
+            f.attributes["State"] = name
+            frames.append(f)
+        self.window._set_source(MemorySource(frames, self.path, "ground and excited state"))
+        self.window.inspector.setCurrentWidget(self)
+
+
+class ConformerSpectraPanel(QWidget):
+    """Weighted average of the spectra of conformers (conformers.json): energies, weights, conformers included;
+    the averaged spectrum updates when the temperature, the weighting or the selection changes."""
+
+    def __init__(self, window, results, path, parent=None):
+        super().__init__(parent)
+        from snow.gui.core import conformers as C
+        self.C = C
+        self.window, self.results, self.path = window, results, path
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        heading = QLabel(f"Conformer-averaged spectra ({results.get('method') or 'spectra'})")
+        heading.setProperty("heading", True)
+        layout.addWidget(heading)
+        row = QHBoxLayout()
+        self.weighting = QComboBox()
+        self.weighting.addItems(C.WEIGHTINGS)
+        self.weighting.setCurrentText(results.get("weighting", C.WEIGHTINGS[0]))
+        self.temperature = QDoubleSpinBox()
+        self.temperature.setRange(1, 5000)
+        self.temperature.setDecimals(1)
+        self.temperature.setSuffix(" K")
+        self.temperature.setValue(float(results.get("temperature", 298.15)))
+        for w in (QLabel("Weights"), self.weighting, QLabel("at"), self.temperature):
+            row.addWidget(w)
+        row.addStretch(1)
+        layout.addLayout(row)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.setProperty("muted", True)
+        layout.addWidget(self.summary)
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["Use", "Conformer", "ΔE (kJ/mol)", "Weight (%)", "Spectrum"])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setMaximumHeight(200)
+        self.table.cellDoubleClicked.connect(self._show_conformer)
+        layout.addWidget(self.table)
+        self.spectra_holder = QVBoxLayout()
+        layout.addLayout(self.spectra_holder, 1)
+        self.spectra = None
+        self._fill()
+        self.weighting.currentTextChanged.connect(self._update)
+        self.temperature.valueChanged.connect(self._update)
+        self._update()
+
+    def _entries(self):
+        return self.results["conformers"]
+
+    def _fill(self):
+        entries = self._entries()
+        self.table.setRowCount(len(entries))
+        self._checks = []
+        for r, e in enumerate(entries):
+            check = QCheckBox()
+            check.setChecked(e.get("uvvis") is not None)
+            check.setEnabled(e.get("uvvis") is not None)
+            check.toggled.connect(self._update)
+            self._checks.append(check)
+            self.table.setCellWidget(r, 0, check)
+            self.table.setItem(r, 1, _item(e.get("label") or f"{r + 1}"))
+            self.table.setItem(r, 4, _item("yes" if e.get("uvvis") else "— (skipped)"))
+
+    def _update(self, *args):
+        C = self.C
+        entries = self._entries()
+        energies = [e.get("energy_eV") if e.get("energy_eV") is not None else 0.0 for e in entries]
+        include = [c.isChecked() for c in self._checks]
+        boltzmann = self.weighting.currentText().startswith("Boltzmann")
+        if boltzmann and any(e.get("energy_eV") is None for e in entries):
+            self.weighting.blockSignals(True)
+            self.weighting.setCurrentText(C.WEIGHTINGS[1])
+            self.weighting.blockSignals(False)
+            boltzmann = False
+        self.temperature.setEnabled(boltzmann)
+        w = C.weights(energies, self.temperature.value(), "Boltzmann" if boltzmann else "equal", include)
+        lowest = min(energies, default=0.0)            # ΔE from the lowest conformer, included or not
+        for r, (e, x) in enumerate(zip(energies, w)):
+            self.table.setItem(r, 2, _item((e - lowest) * C.KJ_MOL_PER_EV, "{:.2f}"))
+            self.table.setItem(r, 3, _item(100 * x, "{:.1f}"))
+        n_used = int(np.sum(w > 0))
+        effective = 1.0 / np.sum(w ** 2) if n_used else 0
+        self.summary.setText(f"{n_used} of {len(entries)} conformers in the average; effective number "
+                             f"{effective:.1f}" + (f"; Boltzmann weights at {self.temperature.value():g} K"
+                                                  if boltzmann else "; equal weights")
+                             + ". Double-click a conformer to show its structure.")
+        if self.spectra is not None:
+            self.spectra.setParent(None)
+            self.spectra.deleteLater()
+            self.spectra = None
+        try:
+            uv = C.average_uvvis([e.get("uvvis") for e in entries], w)
+        except ValueError as err:
+            label = QLabel(f"⚠ {err}")
+            self.spectra_holder.addWidget(label)
+            self.spectra = label
+            return
+        self.spectra = ExcitationSpectraWidget(uv, f"{self.results.get('method', '')}, {n_used} conformers",
+                                               self.path)
+        self.spectra_holder.addWidget(self.spectra)
+
+    def _show_conformer(self, row, col):
+        e = self._entries()[row]
+        if not e.get("elements") or not e.get("positions"):
+            return
+        from snow.gui.core.frame import Frame
+        from snow.gui.core.io import MemorySource
+        frame = Frame(np.array(e["elements"]), np.asarray(e["positions"], float))
+        if e.get("energy_eV") is not None:
+            frame.attributes["Energy (eV)"] = float(e["energy_eV"])
+        self.window._set_source(MemorySource([frame], self.path, e.get("label") or "conformer"))
+        self.window.inspector.setCurrentWidget(self)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1247,3 +1691,26 @@ class XpsPanel(ResultsTable):
         ax.set_title(f"{self.results['element']} {self.results['level']}")
         _style_axes(ax)
         fig.canvas.draw_idle()
+
+
+# panels of the "pysnow_results" kinds (results_panel): kind -> (title or title(data),
+# factory(window, data, path) -> widget); the other kinds have a module results_<kind>.py
+PANELS = {
+    "vibrations": ("Vibrations", VibrationsPanel),
+    "phonons": ("Phonons", lambda window, data, path: PhononsPanel(data, path)),
+    "adsorption": ("Adsorption", AdsorptionPanel),
+    "neb": ("NEB", NebPanel),
+    "isotherm": ("Isotherm", IsothermPanel),
+    "eos": ("Stability", StabilityPanel),
+    "convergence": ("Convergence", ConvergencePanel),
+    "electronic": ("Electronic structure", ElectronicResultsPanel),
+    "xtb_properties": ("xTB properties", XtbPropertiesPanel),
+    "dataset": ("ML dataset", DatasetPanel),
+    "exafs": ("EXAFS", ExafsPanel),
+    "xps": ("XPS", XpsPanel),
+    "uvvis": ("UV/Vis · ECD", UvVisPanel),
+    "conformers": ("Conformer spectra", ConformerSpectraPanel),
+    "regc": ("Surface phase diagram", _regc_panel),
+    "excited_state": ("Excited state", ExcitedStatePanel),
+    "qe_task": (_qe_task_title, _qe_task_panel),
+}

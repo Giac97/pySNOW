@@ -68,9 +68,10 @@ class Candidate:
     note: str = ""
 
 
-def cache_dir() -> str:
+def cache_dir(sub: str = "pseudos") -> str:
+    """``$XDG_CACHE_HOME/snow/<sub>`` (default ~/.cache/snow/<sub>), created if missing."""
     base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
-    path = os.path.join(base, "snow", "pseudos")
+    path = os.path.join(base, "snow", sub)
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -193,6 +194,22 @@ class UPFInfo:
     z_valence: Optional[float] = None
     ecutwfc: Optional[float] = None  # suggested cutoffs (Ry), if written in the file
     ecutrho: Optional[float] = None
+    relativistic: str = ""           # 'full' (spin-orbit), 'scalar' or 'no'
+    core_correction: Optional[bool] = None
+    n_wfc: Optional[int] = None      # atomic (pseudo-)wavefunctions in PP_PSWFC: projwfc.x needs some
+    path: str = ""
+    beta_l: tuple = ()               # angular momentum of every projector (PP_BETA): 2l+1 projectors each
+    wfc_l: tuple = ()                # angular momentum of every atomic wavefunction (PP_CHI)
+
+    @property
+    def n_projectors(self) -> int:
+        """Number of beta functions times their 2l+1 components (nh of pw.x)."""
+        return sum(2 * l + 1 for l in self.beta_l)
+
+    @property
+    def n_atomic_wfc(self) -> int:
+        """Atomic wavefunctions times their 2l+1 components (natomwfc of pw.x, per atom)."""
+        return sum(2 * l + 1 for l in self.wfc_l)
 
 
 def normalize_functional(text: str) -> str:
@@ -207,8 +224,30 @@ def normalize_functional(text: str) -> str:
     return t.title() if t else ""
 
 
+_UPF_CACHE = {}
+
+
 def upf_info(path: str) -> UPFInfo:
-    """Element, functional, type, valence and suggested cutoffs from the header of a UPF (v1 or v2) file."""
+    """Element, functional, type, valence and suggested cutoffs from the header of a UPF (v1 or v2) file (cached
+    while the file is unchanged)."""
+    try:
+        stat = os.stat(path)
+        key = (os.path.abspath(path), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = None
+    if key is not None and key in _UPF_CACHE:
+        from dataclasses import replace
+        return replace(_UPF_CACHE[key])
+    info = _upf_info(path)
+    if key is not None:
+        if len(_UPF_CACHE) > 500:
+            _UPF_CACHE.clear()
+        _UPF_CACHE[key] = info
+    from dataclasses import replace
+    return replace(info)
+
+
+def _upf_info(path: str) -> UPFInfo:
     with open(path, "r", errors="replace") as f:
         head = f.read(60000)
     info = UPFInfo()
@@ -218,6 +257,13 @@ def upf_info(path: str) -> UPFInfo:
         info.element = attrs.get("element", "").strip()
         info.functional = normalize_functional(attrs.get("functional", ""))
         info.pseudo_type = attrs.get("pseudo_type", "").strip().upper()
+        info.relativistic = attrs.get("relativistic", "").strip().lower()
+        if attrs.get("has_so", "").lower().startswith("t"):
+            info.relativistic = "full"
+        if "core_correction" in attrs:
+            info.core_correction = attrs["core_correction"].lower().startswith("t")
+        if attrs.get("number_of_wfc", "").strip().isdigit():
+            info.n_wfc = int(attrs["number_of_wfc"])
         if info.pseudo_type in ("USPP",):
             info.pseudo_type = "US"
         if attrs.get("is_paw", "").lower().startswith("t"):
@@ -246,6 +292,34 @@ def upf_info(path: str) -> UPFInfo:
                     info.z_valence = float(ln.split()[0])
                 except ValueError:
                     pass
+            elif "wavefunctions" in low and "projectors" in low:      # 'Nwfc Nbeta  Wavefunctions, Projectors'
+                try:
+                    info.n_wfc = int(ln.split()[0])
+                except ValueError:
+                    pass
+    info.path = path
+    with open(path, "r", errors="replace") as f:
+        text = f.read()
+    if info.n_wfc is None:                    # count the PP_CHI blocks (the PSWFC section may be far in the file)
+        if "<PP_PSWFC" in text:
+            info.n_wfc = len(re.findall(r"<PP_CHI[\s.>]", text))
+    # angular momenta of the projectors and of the atomic wavefunctions (cost estimates, natomwfc)
+    betas = re.findall(r"<PP_BETA\.\d+([^>]*)>", text)
+    if betas:                                 # UPF v2: attributes
+        info.beta_l = tuple(int(m.group(1)) for b in betas
+                            for m in [re.search(r'angular_momentum\s*=\s*"\s*(\d+)', b)] if m)
+    else:                                     # UPF v1: '<PP_BETA>' then 'index  l  Beta L'
+        info.beta_l = tuple(int(l) for l in re.findall(r"<PP_BETA>\s*\n\s*\d+\s+(\d+)", text))
+    chis = re.findall(r"<PP_CHI\.\d+([^>]*)>", text)
+    if chis:
+        info.wfc_l = tuple(int(m.group(1)) for c in chis for m in [re.search(r'\bl\s*=\s*"\s*(\d+)', c)] if m)
+    else:
+        block = re.search(r"<PP_PSWFC>(.*?)</PP_PSWFC>", text, re.S)
+        if block:
+            info.wfc_l = tuple(int(l) for l in re.findall(r"^\s*\d[SPDFspdf]\s+(\d)\s+[-\d.]+\s+Wavefunction",
+                                                         block.group(1), re.M))
+    if not info.relativistic and re.search(r"<PP_SPIN_ORB|full[ -]relativistic", head, re.I):
+        info.relativistic = "full"
     for key, attr in (("wavefunctions", "ecutwfc"), ("charge density", "ecutrho")):
         match = re.search(rf"Suggested minimum cutoff for {key}:\s*([\d.]+)\s*Ry", head)
         if match and getattr(info, attr) is None and float(match.group(1).rstrip(".") or 0) > 1.0:
@@ -263,6 +337,88 @@ def suggest_cutoffs(infos, minimum_wfc: float = 30.0):
     dual = 8.0 if any(i.pseudo_type in ("US", "PAW") for i in infos) else 4.0
     rho = max([dual * wfc] + [i.ecutrho for i in infos if i.ecutrho])
     return float(round(wfc)), float(round(rho))
+
+
+# requirements of the QE programs on the pseudopotentials
+TASK_REQUIREMENTS = {
+    "raman": ({"NC"}, "LDA", "Raman intensities of ph.x need norm-conserving LDA pseudopotentials"),
+    "epsilon": ({"NC"}, None, "epsilon.x works with norm-conserving pseudopotentials only"),
+    "turbo": ({"NC", "US"}, None, "TDDFPT (turbo_*) supports norm-conserving and ultrasoft pseudopotentials"),
+    "elf": ({"NC"}, None, "The ELF of pp.x (plot_num = 8) is computed for norm-conserving pseudopotentials only"),
+    # not a type requirement: projwfc.x projects on the atomic wavefunctions stored in the files (PP_PSWFC)
+    "projwfc": (None, None, "projwfc.x (projected DOS, fat bands, Löwdin charges) needs pseudopotentials with "
+                            "atomic wavefunctions (PP_PSWFC)"),
+}
+
+
+def pseudo_checks(infos, values, tasks=(), valence=None):
+    """Checks of the pseudopotentials of a pw.x input before running: [(level, message)], level 'error',
+    'warning' or 'info'. infos: {element: UPFInfo or None (missing)}; values: {namelist: {key: value}};
+    tasks: keys of TASK_REQUIREMENTS planned after pw.x; valence: {element: usual valence} for semicore notes."""
+    out = []
+    system = values.get("SYSTEM", {})
+    missing = sorted(el for el, i in infos.items() if i is None)
+    if missing:
+        out.append(("error", f"No pseudopotential file for {', '.join(missing)}"))
+    known = {el: i for el, i in infos.items() if i is not None}
+    for el, i in known.items():
+        if i.element and i.element.strip().lower() != el.lower():
+            out.append(("error", f"{os.path.basename(i.path)} is a pseudopotential of {i.element}, not {el}"))
+    functionals = {i.functional for i in known.values() if i.functional}
+    input_dft = (system.get("input_dft") or "").strip()
+    if len(functionals) > 1 and not input_dft:
+        out.append(("error", f"Different functionals ({', '.join(sorted(functionals))}): pw.x stops unless "
+                             "input_dft is set (better: pseudopotentials of one functional)"))
+    elif input_dft and functionals and normalize_functional(input_dft) not in functionals:
+        out.append(("warning", f"input_dft = {input_dft} overrides the {', '.join(sorted(functionals))} of the "
+                               "pseudopotentials: inconsistent cores"))
+    types = {i.pseudo_type for i in known.values() if i.pseudo_type}
+    if len(types) > 1:
+        out.append(("info", f"Mixed pseudopotential types ({', '.join(sorted(types))}): fine for pw.x, but some "
+                            "post-processing codes need one type"))
+    ecutwfc = float(system.get("ecutwfc") or 0)
+    ecutrho = float(system.get("ecutrho") or 0) or 4 * ecutwfc
+    if known:
+        wfc, rho = suggest_cutoffs(list(known.values()), minimum_wfc=0.0)
+        if wfc and ecutwfc < wfc - 1e-6:
+            out.append(("warning", f"ecutwfc = {ecutwfc:g} Ry is below the {wfc:g} Ry suggested by the "
+                                   "pseudopotentials"))
+        if rho and ecutrho < rho - 1e-6:
+            out.append(("warning", f"ecutrho = {ecutrho:g} Ry is below the {rho:g} Ry needed "
+                                   + ("(ultrasoft/PAW: 8-12 × ecutwfc)" if types & {"US", "PAW"} else "")))
+    soc = bool(system.get("lspinorb"))
+    full = sorted(el for el, i in known.items() if i.relativistic == "full")
+    if soc and len(full) < len(known):
+        out.append(("error", "lspinorb needs fully relativistic pseudopotentials: not for "
+                             + ", ".join(sorted(set(known) - set(full)))))
+    elif full and not soc:
+        out.append(("info", f"Fully relativistic pseudopotentials ({', '.join(full)}) without lspinorb: pw.x "
+                            "averages the spin-orbit part (scalar relativistic)"))
+    if system.get("noncolin") is False and soc:
+        out.append(("error", "lspinorb needs noncolin = .true."))
+    for el, i in known.items():
+        nominal = (valence or {}).get(el)
+        if nominal and i.z_valence and i.z_valence > nominal + 0.5:
+            out.append(("info", f"{el}: {i.z_valence:g} valence electrons (semicore states included): more "
+                                "accurate and more expensive"))
+        if i.core_correction is False and el in ("Na", "K", "Rb", "Cs", "Ca", "Sr", "Ba", "Mn", "Fe", "Co", "Ni",
+                                                 "Cr", "V", "Ti", "Cu", "Zn") and system.get("nspin") in ("2", 2):
+            out.append(("warning", f"{el}: no non-linear core correction with spin polarization: magnetic "
+                                   "moments may be inaccurate"))
+    for task in tasks:
+        allowed, functional, text = TASK_REQUIREMENTS[task]
+        if task == "projwfc":
+            bad = sorted(el for el, i in known.items() if i.n_wfc == 0)
+            if bad:
+                out.append(("error", f"{text}: {', '.join(f'{os.path.basename(known[el].path)}' for el in bad)} "
+                                     "have none (e.g. SG15 ONCV files): use SSSP, PSlibrary or PseudoDojo ones"))
+            continue
+        bad = sorted(el for el, i in known.items() if i.pseudo_type and i.pseudo_type not in allowed)
+        if bad:
+            out.append(("error", f"{text} ({', '.join(bad)} are not)"))
+        if functional and functionals and functionals != {functional}:
+            out.append(("error", f"{text} (the functional is {', '.join(sorted(functionals))})"))
+    return out
 
 
 # --------------------------------------------------------------------------------------------

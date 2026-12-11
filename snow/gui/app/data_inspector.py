@@ -411,13 +411,13 @@ class DataInspector(QTabWidget):
             return
         expr = self.filter_edit.text().strip()
         rows = None
-        self.filter_edit.setStyleSheet("")
+        theme.set_status(self.filter_edit)
         self.filter_edit.setToolTip("Available names: " + ", ".join(expressions.available_names(self.frame)))
         if expr:
             try:
                 rows = np.where(expressions.evaluate(self.frame, expr).astype(bool))[0]
             except Exception as err:
-                self.filter_edit.setStyleSheet(f"color: {theme.current().danger};")
+                theme.set_status(self.filter_edit, "danger")
                 self.filter_edit.setToolTip(str(err))
         self.particle_model.set_frame(self.frame, rows)
         shown = self.particle_model.rowCount()

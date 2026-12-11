@@ -60,33 +60,47 @@ PROPS_FIELDS = [
           when=lambda v: v["uvvis"]),
 ]
 
-_STDA_HELPER = '''
+_STDA_HELPER = r'''
+import re
 
-def run_stda(atoms, charge, uhf, solvent):
-    """sTDA-xTB excitations in the folder uvvis: {'energies_eV', 'wavelengths_nm', 'f_osc'} or None."""
+
+def transition_labels(pairs, nocc):
+    """[[label, weight %], ...] per state from the sTDA amplitudes ((amplitude, i, a), MO numbers from 1)."""
+    out = []
+    for state in pairs:
+        items = []
+        for amp, i, a in state:
+            i, a = int(i), int(a)
+            if nocc:
+                hole = 'H' if i == nocc else f'H-{nocc - i}'
+                part = 'L' if a == nocc + 1 else f'L+{a - nocc - 1}'
+            else:
+                hole, part = str(i), str(a)
+            items.append([f'{hole}→{part}', round(100 * float(amp) ** 2, 1)])
+        out.append(items)
+    return out
+
+
+def stda_excitations(atoms, folder, charge, uhf, solvent, xtb4stda, stda):
+    """Runs xtb4stda and stda in `folder`: {'energies_eV', 'wavelengths_nm', 'f_osc', ...} or None."""
     import shutil
     import subprocess
-    xtb4stda = shutil.which('xtb4stda') or os.path.join(STDA_HOME, 'xtb4stda')
-    stda = shutil.which('stda') or os.path.join(STDA_HOME, 'stda')
-    if not (os.path.isfile(xtb4stda) and os.path.isfile(stda)):
-        print('UV/Vis skipped: xtb4stda/stda not found (install sTDA-xTB from pySNOW)', flush=True)
-        return None
-    os.makedirs('uvvis', exist_ok=True)
+    os.makedirs(folder, exist_ok=True)
     home = os.path.dirname(os.path.realpath(xtb4stda))
     for name in os.listdir(home):          # parameters next to the run: long paths are cut by the Fortran code
         if name.startswith('.param_'):
-            shutil.copy(os.path.join(home, name), os.path.join('uvvis', name))
-    write('uvvis/mol.xyz', atoms, format='xyz')
+            shutil.copy(os.path.join(home, name), os.path.join(folder, name))
+    write(os.path.join(folder, 'mol.xyz'), atoms, format='xyz')
     args = [xtb4stda, 'mol.xyz', '-chrg', str(charge)] + (['-uhf', str(uhf)] if uhf else [])
     if solvent:
         args += ['-gbsa', solvent]
     env = dict(os.environ, XTB4STDAHOME='.', OMP_STACKSIZE='1G')
     for argv, log in ((args, 'xtb4stda.out'), ([stda, '-xtb', '-e', str(UV_EMAX)], 'stda.out')):
-        with open(os.path.join('uvvis', log), 'w') as out:
-            subprocess.run(argv, cwd='uvvis', stdout=out, stderr=subprocess.STDOUT, env=env)
-    with open('uvvis/stda.out') as f:
+        with open(os.path.join(folder, log), 'w') as out:
+            subprocess.run(argv, cwd=folder, stdout=out, stderr=subprocess.STDOUT, env=env)
+    with open(os.path.join(folder, 'stda.out')) as f:
         text = f.read()
-    rows = []
+    rows, pairs = [], []
     block = text.split('excitation energies, transition moments and TDA amplitudes')
     if len(block) > 1:
         for line in block[1].splitlines()[2:]:
@@ -94,14 +108,32 @@ def run_stda(atoms, charge, uhf, solvent):
             if len(parts) < 5 or not parts[0].isdigit():
                 break
             rows.append([float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])])
+            pairs.append(re.findall(r'([-\d.]+)\(\s*(\d+)->\s*(\d+)\)', line))
     if not rows:
-        print('UV/Vis failed: see uvvis/xtb4stda.out and uvvis/stda.out', flush=True)
         return None
     rows = np.array(rows)
-    print(f'UV/Vis: {len(rows)} excitations up to {rows[:, 0].max():.2f} eV; brightest at '
-          f'{rows[np.argmax(rows[:, 2]), 1]:.1f} nm (f = {rows[:, 2].max():.3f})', flush=True)
+    nocc = re.search(r'oMOs in TDA:\s*(\d+)', text)
     return {'energies_eV': rows[:, 0].tolist(), 'wavelengths_nm': rows[:, 1].tolist(), 'f_osc': rows[:, 2].tolist(),
-            'rotatory_strengths': rows[:, 3].tolist()}       # velocity gauge, 10^-40 esu^2 cm^2 (ECD)
+            'rotatory_strengths': rows[:, 3].tolist(),       # velocity gauge, 10^-40 esu^2 cm^2 (ECD)
+            'transitions': transition_labels(pairs, int(nocc.group(1)) if nocc else None)}
+
+
+def run_stda(atoms, charge, uhf, solvent):
+    """sTDA-xTB excitations in the folder uvvis: {'energies_eV', 'wavelengths_nm', 'f_osc'} or None."""
+    import shutil
+    xtb4stda = shutil.which('xtb4stda') or os.path.join(STDA_HOME, 'xtb4stda')
+    stda = shutil.which('stda') or os.path.join(STDA_HOME, 'stda')
+    if not (os.path.isfile(xtb4stda) and os.path.isfile(stda)):
+        print('UV/Vis skipped: xtb4stda/stda not found (install sTDA-xTB from pySNOW)', flush=True)
+        return None
+    uv = stda_excitations(atoms, 'uvvis', charge, uhf, solvent, xtb4stda, stda)
+    if uv is None:
+        print('UV/Vis failed: see uvvis/xtb4stda.out and uvvis/stda.out', flush=True)
+        return None
+    e, f_osc = np.array(uv['energies_eV']), np.array(uv['f_osc'])
+    print(f'UV/Vis: {len(e)} excitations up to {e.max():.2f} eV; brightest at '
+          f'{uv["wavelengths_nm"][int(np.argmax(f_osc))]:.1f} nm (f = {f_osc.max():.3f})', flush=True)
+    return uv
 '''
 
 _PROPS_BODY = '''
@@ -282,6 +314,125 @@ def ecd_spectrum(energies_ev, rotatory_strengths, grid_ev, width_ev=0.3):
     return (gauss * (e * r)[None, :]).sum(axis=1) / 22.96
 
 
+HC_EV_NM = 1239.84198            # E (eV) = HC_EV_NM / λ (nm)
+EV_CM = 8065.54393               # 1 eV in cm⁻¹
+X_UNITS = {"Wavelength (nm)": "nm", "Energy (eV)": "eV", "Wavenumber (cm⁻¹)": "cm-1"}
+# absorption: ε, cross section σ = 1000 ln(10) ε / N_A (cm² → Å²), oscillator strength per eV, normalized
+ABS_UNITS = {"ε (L mol⁻¹ cm⁻¹)": 1.0, "σ (Å²)": 1000 * np.log(10) / 6.02214076e23 * 1e16,
+             "f per eV": 1 / 28700.0, "Normalized (max 1)": None}
+# ECD: Δε, molar ellipticity [θ] = 3298.2 Δε (deg cm² dmol⁻¹), normalized
+ECD_UNITS = {"Δε (L mol⁻¹ cm⁻¹)": 1.0, "[θ] (deg cm² dmol⁻¹)": 3298.2, "Normalized (max |Δε| 1)": None}
+
+
+def energy_to(x_unit, energies_ev):
+    e = np.asarray(energies_ev, float)
+    return {"nm": HC_EV_NM / e, "eV": e, "cm-1": e * EV_CM}[x_unit]
+
+
+def excitation_spectra(uv, width_ev=0.3, x_unit="nm", abs_unit="ε (L mol⁻¹ cm⁻¹)",
+                       ecd_unit="Δε (L mol⁻¹ cm⁻¹)", x_range=None, n_points=1500, mirror=False):
+    """Broadened spectra of a 'uvvis' block ({energies_eV, f_osc, rotatory_strengths?}): (x, absorption, ecd or
+    None), Gaussians of FWHM width_ev in energy; x in nm, eV or cm⁻¹ on a grid uniform in x over x_range (default:
+    the bands and their tails); mirror: the other enantiomer (ECD × −1)."""
+    if uv.get("continuous"):
+        return _continuous_spectra(uv, width_ev, x_unit, abs_unit, ecd_unit, x_range, n_points, mirror)
+    e = np.asarray(uv["energies_eV"], float)
+    if x_range is None:
+        margin = max(0.5, 3 * width_ev)
+        lo, hi = energy_to(x_unit, [max(0.5, e.min() - margin), e.max() + margin])
+        x_range = (min(lo, hi), max(lo, hi))
+    x = np.linspace(x_range[0], x_range[1], int(n_points))
+    grid = {"nm": HC_EV_NM / np.clip(x, 1e-6, None), "eV": x, "cm-1": x / EV_CM}[x_unit]
+    absorption = uv_spectrum(e, uv["f_osc"], grid, width_ev)
+    scale = ABS_UNITS[abs_unit]
+    absorption = absorption / max(np.abs(absorption).max(), 1e-30) if scale is None else absorption * scale
+    ecd = None
+    rotatory = uv.get("rotatory_strengths")
+    if rotatory:
+        ecd = ecd_spectrum(e, np.asarray(rotatory, float) * (-1 if mirror else 1), grid, width_ev)
+        scale = ECD_UNITS[ecd_unit]
+        ecd = ecd / max(np.abs(ecd).max(), 1e-30) if scale is None else ecd * scale
+    return x, absorption, ecd
+
+
+def stored_fwhm(uv):
+    """FWHM (eV) of the broadening already in a continuous spectrum (real-time TDDFT), 0 for sticks."""
+    return 2 * np.sqrt(2 * np.log(2)) * float(uv.get("sigma_eV", 0.0)) if uv.get("continuous") else 0.0
+
+
+def _continuous_spectra(uv, width_ev, x_unit, abs_unit, ecd_unit, x_range, n_points, mirror):
+    """Spectra of a continuous 'uvvis' block (dipole strength S(E) in 1/eV, rotatory strength R(E) in
+    10⁻⁴⁰ cgs/eV, Gaussian broadening sigma_eV): broadened further to FWHM width_ev (a Gaussian convolution: the
+    widths add in quadrature), converted like the stick spectra (ε = 28700 S, Δε = E R / 22.96)."""
+    e = np.asarray(uv["energies_eV"], float)
+    s = np.asarray(uv["S_per_eV"], float)
+    r = np.asarray(uv["R_per_eV"], float) if uv.get("R_per_eV") is not None else None
+    sigma0 = float(uv.get("sigma_eV", 0.0))
+    sigma = width_ev / (2 * np.sqrt(2 * np.log(2)))
+    extra = np.sqrt(max(sigma ** 2 - sigma0 ** 2, 0.0))
+    if extra > 1e-6 and len(e) > 2:
+        de = e[1] - e[0]
+        half = int(np.ceil(4 * extra / de))
+        kernel = np.exp(-0.5 * (np.arange(-half, half + 1) * de / extra) ** 2)
+        kernel /= kernel.sum()
+        smooth = lambda y: np.convolve(np.pad(y, half, mode="edge"), kernel, mode="valid")   # noqa: E731
+        s = smooth(s)
+        if r is not None:
+            r = smooth(r)
+    absorption = 28700.0 * s
+    ecd = None if r is None else e * r / 22.96 * (-1 if mirror else 1)
+    keep = e > 0.3                                  # the zero-frequency end of the Fourier transform
+    e, absorption = e[keep], absorption[keep]
+    ecd = None if ecd is None else ecd[keep]
+    x = energy_to(x_unit, e)
+    order = np.argsort(x)
+    x, absorption = x[order], absorption[order]
+    ecd = None if ecd is None else ecd[order]
+    if x_range is not None:
+        sel = (x >= min(x_range)) & (x <= max(x_range))
+        x, absorption = x[sel], absorption[sel]
+        ecd = None if ecd is None else ecd[sel]
+    scale = ABS_UNITS[abs_unit]
+    absorption = absorption / max(np.abs(absorption).max(), 1e-30) if scale is None else absorption * scale
+    if ecd is not None:
+        scale = ECD_UNITS[ecd_unit]
+        ecd = ecd / max(np.abs(ecd).max(), 1e-30) if scale is None else ecd * scale
+    return x, absorption, ecd
+
+
+def export_spectra(path, uv, method="", sticks=True, **options):
+    """Write the broadened spectra (and the transitions) as CSV (.csv) or whitespace-separated text."""
+    x_unit = options.get("x_unit", "nm")
+    x, absorption, ecd = excitation_spectra(uv, **options)
+    names = [dict((v, k) for k, v in X_UNITS.items())[x_unit], options.get("abs_unit", "ε (L mol⁻¹ cm⁻¹)")]
+    columns = [x, absorption]
+    if ecd is not None:
+        names.append(options.get("ecd_unit", "Δε (L mol⁻¹ cm⁻¹)"))
+        columns.append(ecd)
+    csv = path.lower().endswith(".csv")
+    sep = "," if csv else "  "
+    comment = "" if csv else "# "
+    lines = []
+    if not csv:
+        lines += [f"# Spectra {method}".rstrip(), f"# Gaussian FWHM {options.get('width_ev', 0.3):g} eV"
+                  + (", other enantiomer (ECD x -1)" if options.get("mirror") else "")]
+    lines.append(comment + sep.join(f'"{n}"' if csv else n.replace(" ", "_") for n in names))
+    lines += [sep.join(f"{v:.6g}" for v in row) for row in zip(*columns)]
+    with open(path, "w", encoding="utf-8") as out:
+        out.write("\n".join(lines) + "\n")
+    if sticks and not uv.get("continuous"):
+        e = np.asarray(uv["energies_eV"], float)
+        rot = uv.get("rotatory_strengths") or [0.0] * len(e)
+        sign = -1 if options.get("mirror") else 1
+        head = ["state", "E (eV)", "λ (nm)", "ν (cm⁻¹)", "f", "R (1e-40 esu2 cm2)"]
+        rows = [sep.join([str(k + 1)] + [f"{v:.6g}" for v in (ek, HC_EV_NM / ek, ek * EV_CM, f, sign * r)])
+                for k, (ek, f, r) in enumerate(zip(e, uv["f_osc"], rot))]
+        root, ext = os.path.splitext(path)
+        with open(f"{root}_transitions{ext}", "w", encoding="utf-8") as out:
+            out.write("\n".join([comment + sep.join(f'"{h}"' if csv else h.replace(" ", "_") for h in head)]
+                                 + rows) + "\n")
+
+
 # ============================================================================================
 # Training data for machine-learning potentials
 # ============================================================================================
@@ -438,5 +589,5 @@ def mace_command(results, directory=".", name="finetuned", foundation="medium"):
     return " \\\n    ".join(args)
 
 
-__all__ = ["PROPS_FIELDS", "DATASET_FIELDS", "props_script", "dataset_script", "parse_stda", "uv_spectrum",
+__all__ = ["excitation_spectra", "export_spectra", "stored_fwhm", "energy_to", "X_UNITS", "ABS_UNITS", "ECD_UNITS", "PROPS_FIELDS", "DATASET_FIELDS", "props_script", "dataset_script", "parse_stda", "uv_spectrum",
            "ecd_spectrum", "mace_command", "stda_executables", "STDA_SOLVENTS"]

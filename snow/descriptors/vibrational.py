@@ -40,9 +40,10 @@ def vdos(c, dt, window="hann", zero_pad=4):
     c = np.asarray(c, float)
     n = len(c)
     if window == "hann":
-        c = c * np.hanning(2 * n)[n:]
+        c = c * np.hanning(2 * n + 1)[n:-1]          # 1 at t = 0, → 0 at the last lag
     size = zero_pad * 2 * n
-    spec = np.fft.rfft(np.concatenate([c, c[:0:-1]]), size).real        # even extension: cosine transform
+    # cosine transform C(0) + 2 Σ C(k dt) cos(2π ν k dt): the real part of the (zero-padded) one-sided FFT
+    spec = 2 * np.fft.rfft(c, size).real - c[0]
     freq = np.fft.rfftfreq(size, dt)
     spec = np.maximum(spec, 0)
     area = np.trapezoid(spec, freq)

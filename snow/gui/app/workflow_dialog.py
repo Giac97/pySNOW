@@ -30,6 +30,8 @@ def _spin(lo, hi, value, step, decimals):
 
 
 class ElectronicWorkflowDialog(QEInputDialog):
+    single_pw_run = False
+
     def __init__(self, frame, directory, parent=None):
         self._wf_ready = False
         super().__init__(frame, directory, parent)
@@ -97,6 +99,12 @@ class ElectronicWorkflowDialog(QEInputDialog):
         self._wf_ready = True
         self._changed()
 
+    def check_tasks(self):
+        """projwfc.x (the DOS) needs atomic wavefunctions in the pseudopotentials."""
+        if getattr(self, "_wf_ready", False) and self.wf_dos.isChecked():
+            return ("projwfc",)
+        return ()
+
     def run_label(self):
         from snow.gui.app.input_widgets import frame_formula
         if not getattr(self, "_wf_ready", False):       # called by the pw.x dialog before the Workflow page exists
@@ -124,12 +132,11 @@ class ElectronicWorkflowDialog(QEInputDialog):
         super()._changed(*args)
         if not getattr(self, "_wf_ready", False) or self._loading:
             return
-        t = theme.current()
         try:
             files, steps, info = self.workflow()
         except Exception as err:
             self.error.setText(f"⚠ {err}")
-            self.error.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.error, "danger")
             return
         self.text.setPlainText("\n".join(f"! ===== {name} =====\n{text}" for name, text in files.items()))
         cell, _pos, periodic = qe.build_cell(self.frame, self.structure_page.options())
@@ -153,11 +160,8 @@ class ElectronicWorkflowDialog(QEInputDialog):
             QSettings("pySNOW", "snow-gui").setValue(STATE_KEY, json.dumps(asdict(self.wf_settings())))
 
     def run_live(self):
-        from snow.gui.core.qe_output import read_pw_output
-        from snow.gui.core.runners import STOP_FILE, LiveOutput, with_mpi
-        from snow.gui.app.ase_dialog import _show_results_after
+        from snow.gui.core.runners import STOP_FILE, with_mpi
         self._changed()
-        t = theme.current()
         try:
             files, steps, info = self.workflow(absolute_pseudo_dir=True)
             exe = self.exec_page.validated()
@@ -173,34 +177,47 @@ class ElectronicWorkflowDialog(QEInputDialog):
                                                     [projwfc, "-in", "{input}"], ranks, threads)
         except Exception as err:
             self.error.setText(f"⚠ {err}")
-            self.error.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.error, "danger")
             return
         missing = [sp.pseudo for sp in self.species_page.species()
                    if not os.path.isfile(os.path.join(self.pseudo_dir(), sp.pseudo))]
         if missing:
             self.error.setText(f"⚠ Pseudopotentials not found in pseudo_dir: {', '.join(missing)}")
-            self.error.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.error, "danger")
             return
         directory = self.exec_page.run_directory(self, self.directory, self.run_label())
         if directory is None:
             return
-        for name, text in files.items():
-            with open(os.path.join(directory, name), "w") as f:
-                f.write(text)
         config = dict(info, steps=steps, band_factor=self.wf_factor.value(), stop_file=STOP_FILE,
                       commands=commands)
-        with open(os.path.join(directory, "workflow_config.json"), "w") as f:
-            json.dump(config, f, indent=1)
-        with open(os.path.join(directory, "workflow.py"), "w") as f:
-            f.write(W.driver_script())
-        for old in ["workflow.json"] + [s["output"] for s in steps]:
-            if os.path.exists(os.path.join(directory, old)):
-                os.remove(os.path.join(directory, old))
-        self._save_state()
-        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(W.__file__))))
-        env = dict(env, PYTHONPATH=root + os.pathsep + os.environ.get("PYTHONPATH", ""))
-        first = os.path.join(directory, steps[0]["output"])
-        run = LiveOutput(first, read_pw_output, "QE workflow", "qe-out", post=_show_results_after("workflow.json"))
-        self.run_request = {"directory": directory, "argv": [sys.executable, "-u", "workflow.py"], "env": env,
-                            "code": "QE workflow", "run": run, "stdout": "workflow.log"}
-        self.accept()
+        start_workflow(self, directory, files, config, env, "QE workflow")
+
+
+def start_workflow(dialog, directory, files, config, env, code):
+    """Write the inputs `files`, workflow_config.json (`config`, with its "steps") and the driver script of a
+    workflow (snow.electronic.workflow) in `directory`, remove the outputs of a previous run there, and request its
+    live run from `dialog` (its run_request; the dialog is accepted)."""
+    from snow.electronic.qe_tasks import workflow_progress
+    from snow.gui.app.ase_dialog import _show_results_after
+    from snow.gui.core.qe_output import read_pw_output
+    from snow.gui.core.runners import LiveOutput
+    steps = config["steps"]
+    for name, text in files.items():
+        with open(os.path.join(directory, name), "w") as f:
+            f.write(text)
+    with open(os.path.join(directory, "workflow_config.json"), "w") as f:
+        json.dump(config, f, indent=1)
+    with open(os.path.join(directory, "workflow.py"), "w") as f:
+        f.write(W.driver_script())
+    for old in ["workflow.json"] + [s["output"] for s in steps]:
+        if os.path.exists(os.path.join(directory, old)):
+            os.remove(os.path.join(directory, old))
+    dialog._save_state()
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(W.__file__))))
+    env = dict(env, PYTHONPATH=root + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    first = os.path.join(directory, steps[0]["output"])
+    run = LiveOutput(first, read_pw_output, code, "qe-out", post=_show_results_after("workflow.json"),
+                     progress=workflow_progress)
+    dialog.run_request = {"directory": directory, "argv": [sys.executable, "-u", "workflow.py"], "env": env,
+                          "code": code, "run": run, "stdout": "workflow.log"}
+    dialog.accept()

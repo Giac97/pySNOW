@@ -112,9 +112,9 @@ class FieldsPage(QWidget):
             elif f.kind == "float":
                 try:
                     out[f.name] = float(w.text().replace("d", "e").replace("D", "e"))
-                    w.setStyleSheet("")
+                    theme.set_status(w)
                 except ValueError:
-                    w.setStyleSheet(f"color: {theme.current().danger};")
+                    theme.set_status(w, "danger")
                     raise ValueError(f"{self.title}: '{w.text()}' is not a number for {f.name}") from None
             else:
                 out[f.name] = w.text().strip()
@@ -132,7 +132,7 @@ class FieldsPage(QWidget):
 
     def set_active(self, active, reason):
         self.inactive.setText("" if active else f"⚠ Not written: {reason}")
-        self.inactive.setStyleSheet(f"color: {theme.current().danger};")
+        theme.set_status(self.inactive, "danger")
 
 
 class TaskSignals(QObject):
@@ -482,14 +482,13 @@ class InputDialog(QDialog):
     def changed(self, *args):
         if self._loading:
             return
-        t = theme.current()
         self._update_run_label()               # also when the files cannot be generated yet
         try:
             self.update_pages()
             files = self.generate()
         except Exception as err:
             self.error.setText(f"⚠ {err}")
-            self.error.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.error, "danger")
             return
         current = self.preview_tabs.currentIndex()
         self.preview_tabs.clear()
@@ -506,7 +505,7 @@ class InputDialog(QDialog):
         self.preview_tabs.setCurrentIndex(max(0, min(current, self.preview_tabs.count() - 1)))
         warnings = self.warnings()
         self.error.setText(" ".join(warnings))
-        self.error.setStyleSheet("color: #e0a030;" if warnings else "")
+        theme.set_status(self.error, "warning" if warnings else "")
         self._update_run_label()
 
     def update_pages(self):
@@ -515,18 +514,17 @@ class InputDialog(QDialog):
     def fetch_missing(self, page, missing, what):
         """Before a run: True if nothing is missing; otherwise page.auto_fetch downloads it in the background and
         the run starts again when done (once: a second failure is reported)."""
-        t = theme.current()
         if not missing:
             self._fetch_tried = False
             return True
         if getattr(self, "_fetch_tried", False):
             self._fetch_tried = False
             self.error.setText(f"⚠ The {what} of {', '.join(missing)} could not be obtained: choose the files")
-            self.error.setStyleSheet(f"color: {t.danger};")
+            theme.set_status(self.error, "danger")
             return False
         self._fetch_tried = True
         self.error.setText(f"Getting the {what} of {', '.join(missing)}; the run starts when done…")
-        self.error.setStyleSheet(f"color: {t.muted};")
+        theme.set_status(self.error, "muted")
 
         def done(ok):
             if ok:
@@ -534,7 +532,7 @@ class InputDialog(QDialog):
             else:
                 self._fetch_tried = False
                 self.error.setText(f"⚠ Could not download the {what}: check the network or choose the files")
-                self.error.setStyleSheet(f"color: {theme.current().danger};")
+                theme.set_status(self.error, "danger")
         page.auto_fetch(done)
         return False
 
@@ -574,7 +572,7 @@ class InputDialog(QDialog):
         written = self.write_files(directory, files)
         self.save_state()
         self.error.setText(f"Saved {', '.join(written)} in {directory}")
-        self.error.setStyleSheet(f"color: {theme.current().success};")
+        theme.set_status(self.error, "success")
 
     def write_files(self, directory, files=None):
         import shutil

@@ -103,8 +103,9 @@ def candidate_paths(extra=()) -> list:
 
 def find_executables(extra=()) -> list:
     """Probed executables, the working ones first."""
+    from snow.gui.core.runners import in_own_env
     found = [probe(p) for p in candidate_paths(extra)]
-    return sorted(found, key=lambda e: not e.ok)
+    return sorted(found, key=lambda e: (not e.ok, not in_own_env(e.path)))   # pySNOW's own installation first
 
 
 def find_mpirun(executable: str):

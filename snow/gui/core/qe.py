@@ -76,6 +76,14 @@ NAMELISTS = {
         QEField("degauss", "float", 0.01, 0.0, when=_smearing, always=True, tooltip="Smearing width (Ry)"),
         QEField("nspin", "choice", "1", "1", ["1", "2"],
                 tooltip="2: spin polarized (set the starting magnetization of the species)"),
+        QEField("noncolin", "bool", False, False,
+                tooltip="Non-collinear magnetism (spinors; replaces nspin): moments along the angles below"),
+        QEField("lspinorb", "bool", False, False, when=lambda v: v["SYSTEM"].get("noncolin"),
+                tooltip="Spin-orbit coupling: needs fully relativistic pseudopotentials"),
+        QEField("angle1", "float", 0.0, 0.0, when=lambda v: v["SYSTEM"].get("noncolin"),
+                tooltip="Polar angle θ (degrees, from z) of the starting moments of every magnetic species"),
+        QEField("angle2", "float", 0.0, 0.0, when=lambda v: v["SYSTEM"].get("noncolin"),
+                tooltip="Azimuthal angle φ (degrees, in the xy plane) of the starting moments"),
         QEField("tot_charge", "float", 0.0, 0.0, tooltip="Total charge of the system"),
         QEField("nbnd", "int", 0, 0, tooltip="Number of bands (0 = pw.x default)", minimum=0, maximum=100000),
         QEField("input_dft", "str", "", "", tooltip="Override the functional of the pseudopotentials (e.g. PBE)"),
@@ -92,6 +100,10 @@ NAMELISTS = {
         QEField("mixing_mode", "choice", "plain", "plain", ["plain", "TF", "local-TF"],
                 tooltip="local-TF helps inhomogeneous systems such as surfaces and clusters"),
         QEField("diagonalization", "choice", "david", "david", ["david", "cg", "ppcg", "paro", "rmm-davidson"]),
+        QEField("startingpot", "choice", "atomic", "atomic", ["atomic", "file"],
+                tooltip="file: start from the charge density in outdir/prefix.save (e.g. of a converged run)"),
+        QEField("startingwfc", "choice", "atomic+random", "atomic+random", ["atomic+random", "atomic", "random", "file"],
+                tooltip="file: start from the wavefunctions in outdir/prefix.save (same k-points and cutoff)"),
     ],
     "IONS": [
         QEField("ion_dynamics", "choice", "bfgs", None, ["bfgs", "damp", "fire", "verlet", "langevin", "beeman"],
@@ -353,10 +365,20 @@ def _namelist_lines(name, values, all_values, extra_lines="", species=None, n_at
         if not f.always and (value == f.code_default or (f.kind == "str" and value == "")
                              or (f.name in ("nbnd", "max_seconds", "ecutrho") and not value)):
             continue
+        if f.name in ("angle1", "angle2"):
+            continue                    # per species, below
         if f.name == "nspin":
+            if values.get("noncolin"):
+                continue                # implied by noncolin
             value = int(value)
         lines.append(f"  {f.name} = {fortran(value)}")
-    if name == "SYSTEM" and int(values.get("nspin", 1)) == 2:
+    magnetic = name == "SYSTEM" and (int(values.get("nspin", 1)) == 2 or values.get("noncolin"))
+    if magnetic and values.get("noncolin"):
+        for k, sp in enumerate(species, 1):
+            if abs(sp.magnetization) > 1e-8:
+                lines.append(f"  angle1({k}) = {fortran(float(values.get('angle1', 0.0)))}")
+                lines.append(f"  angle2({k}) = {fortran(float(values.get('angle2', 0.0)))}")
+    if magnetic:
         for k, sp in enumerate(species, 1):
             zv = sp.z_valence
             if zv:   # moment in μB: fraction of the valence charge
@@ -453,8 +475,48 @@ def pw_input(frame, values: dict, species: list, structure: StructureOptions, kp
     else:
         lines += ["K_POINTS automatic", "  " + " ".join(str(n) for n in grid) + "  "
                   + " ".join(str(int(s)) for s in kpoints.shift)]
+    cards = (extra.get("CARDS") or "").strip()
+    if cards:                 # free cards after K_POINTS (e.g. HUBBARD of QE >= 7.1)
+        lines += ["", cards]
     return "\n".join(lines) + "\n"
 
 
 def available_pseudos(pseudo_dir):
     return sorted(os.path.basename(p) for p in glob.glob(os.path.join(pseudo_dir, "*")) if p.lower().endswith(".upf"))
+
+
+def set_extra_key(text: str, key: str, value) -> str:
+    """Free namelist lines with `key = value` set (replacing an existing line of the key) or removed (value None)."""
+    pattern = re.compile(rf"^\s*{re.escape(key)}\s*=", re.IGNORECASE)
+    lines = [ln for ln in (text or "").splitlines() if not pattern.match(ln)]
+    if value is not None:
+        lines.append(f"{key} = {fortran(value)}")
+    return "\n".join(ln for ln in lines if ln.strip() or len(lines) == 1)
+
+
+def extra_keys(text: str) -> dict:
+    """{key: value text} of free namelist lines."""
+    out = {}
+    for ln in (text or "").splitlines():
+        m = re.match(r"^\s*([A-Za-z_]\w*(?:\([^)]*\))?)\s*=\s*(.+?)\s*,?\s*$", ln.split("!")[0])
+        if m:
+            out[m.group(1).lower()] = m.group(2)
+    return out
+
+
+CARD_NAMES = ("HUBBARD", "OCCUPATIONS", "CONSTRAINTS", "ATOMIC_VELOCITIES", "ATOMIC_FORCES", "ADDITIONAL_K_POINTS",
+              "SOLVENTS", "TOTAL_CHARGE")
+
+
+def replace_card(cards: str, card: str) -> str:
+    """Extra cards with `card` (whose first word is the card name) replacing the card of the same name."""
+    name = card.split()[0].upper() if card.strip() else ""
+    out, skipping = [], False
+    for ln in (cards or "").splitlines():
+        head = ln.strip().split()[0].upper() if ln.strip() else ""
+        if head in CARD_NAMES:
+            skipping = head == name
+        if not skipping:
+            out.append(ln)
+    text = "\n".join(out).strip()
+    return (text + "\n\n" + card.strip() if text else card.strip()) if card.strip() else text
